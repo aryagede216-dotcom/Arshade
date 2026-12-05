@@ -84,15 +84,13 @@ static NSUInteger                 g_depthW          = 0;
 static NSUInteger                 g_depthH          = 0;
 static bool                       g_hasPrevFrame    = false;
 
-// Pelacak depth attachment terbesar di frame berjalan
 static id<MTLTexture>             g_frameDepthTex     = nil;
 static NSUInteger                 g_frameMaxDepthArea = 0;
 
 static inline bool IsDepthPixelFormat(MTLPixelFormat fmt) {
-    switch (fmt) {
-        case MTLPixelFormatDepth16Unorm:
+    switch ((NSUInteger)fmt) {
+        case 250: // MTLPixelFormatDepth16Unorm (iOS 13+)
         case MTLPixelFormatDepth32Float:
-        case MTLPixelFormatDepth24Unorm_Stencil8:
         case MTLPixelFormatDepth32Float_Stencil8:
             return true;
         default:
@@ -160,7 +158,6 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
-// Konversi raw Z-buffer [0..1] ke jarak linear ternormalisasi [0..1]
 inline float linearizeDepth(float d) {
     const float zNear = 0.35;
     const float zFar  = 600.0;
@@ -168,14 +165,12 @@ inline float linearizeDepth(float d) {
     return saturate((zEye - zNear) / (zFar - zNear));
 }
 
-// Rekonstruksi posisi 3D view-space (meter) dari UV & depth linear
 inline float3 getViewPos(float2 uv, float zLin) {
     float2 ndc = uv * 2.0 - 1.0;
     float zMeters = zLin * 600.0 + 0.35;
     return float3(ndc.x * zMeters * 0.85, ndc.y * zMeters * 0.52, zMeters);
 }
 
-// Fast Approximate Anti-Aliasing (FXAA 3.11 Lite FP16)
 inline half3 applyFXAA(texture2d<half> tex, sampler s, float2 uv, float2 texel, half3 centerCol, float strength) {
     half lumaM  = getLuma(centerCol);
     half lumaNW = getLuma(tex.sample(s, uv + float2(-texel.x, -texel.y)).rgb);
@@ -214,7 +209,6 @@ inline half3 applyFXAA(texture2d<half> tex, sampler s, float2 uv, float2 texel, 
     return mix(centerCol, aaCol, half(saturate(strength)));
 }
 
-// ColorMod GTA SA PC
 inline half3 applyColorMod(half3 col, float intensity, float vibrance, float temp) {
     half3 res = col;
 
@@ -250,8 +244,7 @@ inline half3 applyColorMod(half3 col, float intensity, float vibrance, float tem
     return saturate(res);
 }
 
-// PASS 1: True 3D SSAO (View-Space Normal + Hemisphere Sampling) + HUD Mask
-// Output: R = Occlusion, G = LinearDepth01 (atau Luma saat fallback), B = isHUD
+// PASS 1: True 3D SSAO + HUD Mask
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           depth2d<float> depthTex [[texture(1)]],
@@ -263,7 +256,6 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
 
-    // Deteksi tepi tajam HUD agar teks/minimap tidak terpengaruh shader
     half nL = getLuma(colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
@@ -272,17 +264,14 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                          max(abs(nD - centerLuma), abs(nU - centerLuma)));
     half isHUD = (sharpEdge > 0.50h) ? 1.0h : 0.0h;
 
-    // Jika 3D Depth Buffer tersedia
     if (u.hasDepth > 0.5) {
         float rawD = depthTex.sample(ds, uv);
         float centerZ = linearizeDepth(rawD);
 
-        // Langit / far plane atau HUD tidak diberi AO
         if (isHUD > 0.5h || rawD >= 0.9985 || u.aoIntensity <= 0.01) {
             return half4(0.0h, half(centerZ), isHUD, 1.0h);
         }
 
-        // Rekonstruksi Normal 3D dari kedalaman piksel bertetangga (anti-edge bleeding)
         float zL = linearizeDepth(depthTex.sample(ds, uv + float2(-texel.x, 0.0)));
         float zR = linearizeDepth(depthTex.sample(ds, uv + float2( texel.x, 0.0)));
         float zD = linearizeDepth(depthTex.sample(ds, uv + float2(0.0, -texel.y)));
@@ -298,7 +287,6 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         float3 dPdy = (abs(zU - centerZ) < abs(centerZ - zD)) ? (pU - pC) : (pC - pD);
         float3 normal = normalize(cross(dPdy, dPdx));
 
-        // Radius perspektif: makin dekat kamera makin lebar, makin jauh makin rapat
         float scale = max(u.resY, 1.0) / 1080.0;
         float radiusPx = clamp((u.aoRadius * 48.0 * scale) / max(pC.z * 0.14, 0.55), 5.0, 52.0);
         float worldRadius = clamp(u.aoRadius * 1.35, 0.25, 3.5);
@@ -322,20 +310,17 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
 
             if (dist > 0.015 && dist < worldRadius) {
                 float nDotV = dot(normal, v / dist);
-                // Bias 0.15 mencegah self-occlusion pada permukaan datar
                 float occ = max(0.0, nDotV - 0.15);
                 float rangeFalloff = 1.0 - smoothstep(worldRadius * 0.35, worldRadius, dist);
                 totalAO += occ * rangeFalloff;
             }
         }
 
-        // Redam AO perlahan pada jarak sangat jauh (> 180m)
         float distFade = 1.0 - smoothstep(0.25, 0.65, centerZ);
         float occlusion = clamp((totalAO / 12.0) * u.aoIntensity * 2.4 * distFade, 0.0, 0.82);
         return half4(half(occlusion), half(centerZ), isHUD, 1.0h);
     }
 
-    // Fallback 2D Luminance AO (hanya dipakai jika depth buffer belum tertangkap)
     if (isHUD > 0.5h || u.aoIntensity <= 0.01) {
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
@@ -366,7 +351,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Akhir (FXAA, 3D DoF, Motion Blur, 3D AO, 3D Fog, Bloom, ColorMod)
+// PASS 2: Komposit Akhir
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -387,24 +372,20 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float rawD = (u.hasDepth > 0.5) ? depthTex.sample(ds, uv) : 1.0;
     float zLin = (u.hasDepth > 0.5) ? linearizeDepth(rawD) : float(aoC.g);
 
-    // Mode Debug Z-Buffer (seperti ReShade DisplayDepth.fx)
     if (u.depthDebug > 0.5) {
         if (u.hasDepth < 0.5) {
-            return half4(0.85h, 0.15h, 0.25h, 1.0h); // Merah jika depth belum aktif
+            return half4(0.85h, 0.15h, 0.25h, 1.0h);
         }
-        // Kurva akar agar detail dekat & menengah terlihat kontras
         half visD = half(pow(saturate(zLin), 0.45));
         return half4(visD, visD, visD, 1.0h);
     }
 
-    // 1. FXAA Anti-Aliasing
     half3 src = (u.fxaaStrength > 0.01)
               ? applyFXAA(colorTex, s, uv, texel, base.rgb, u.fxaaStrength)
               : base.rgb;
     half3 col = src;
     float noise = ignNoise(in.position.xy);
 
-    // 2. True 3D Depth of Field (Bokeh DoF berbasis Z-Buffer)
     if (u.hasDepth > 0.5 && u.dofIntensity > 0.01 && rawD < 0.9985) {
         float coc = smoothstep(u.dofFocus, min(u.dofFocus + 0.35, 0.95), zLin);
         if (coc > 0.02) {
@@ -424,7 +405,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 float2 offs = (rotMat * bokDirs[i]) * texel * blurRad;
                 float2 sUV = clamp(uv + offs, float2(0.002), float2(0.998));
                 float sZ = linearizeDepth(depthTex.sample(ds, sUV));
-                // Jangan bocorkan blur latar belakang ke objek foreground yang dekat
                 if (sZ >= zLin - 0.02 && aoTex.sample(s, sUV).b <= 0.35h) {
                     dofAcc += colorTex.sample(s, sUV).rgb;
                     dofW += 1.0h;
@@ -434,7 +414,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // 3. Smooth Reprojected Motion Blur
     if (u.motionBlur > 0.01) {
         float2 centerDir = uv - 0.5;
         float dist = length(centerDir);
@@ -477,7 +456,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // 4. Geometry-Aware Bilateral AO Blur
     if (u.aoIntensity > 0.01) {
         constexpr float2 o4[4] = { float2(3.0, 0.0), float2(-3.0, 0.0), float2(0.0, 3.0), float2(0.0, -3.0) };
         half ao = aoC.r;
@@ -492,18 +470,15 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= (1.0h - ao / wsum);
     }
 
-    // 5. True 3D Atmospheric Distance Fog
     if (u.hasDepth > 0.5 && u.fogIntensity > 0.01 && rawD < 0.9985) {
         float fogStart = 0.04;
         float fogFactor = 1.0 - exp(-max(0.0, zLin - fogStart) * (u.fogDensity * 8.5));
         fogFactor = saturate(fogFactor * u.fogIntensity);
-        // Ambil warna horizon lembut agar menyatu dengan cuaca game
         half3 horizonCol = colorTex.sample(s, float2(uv.x, 0.22)).rgb;
         half3 fogCol = mix(half3(0.72h, 0.78h, 0.86h), horizonCol, 0.65h);
         col = mix(col, fogCol, half(fogFactor));
     }
 
-    // 6. Adaptive Sharpen
     if (u.sharpness > 0.01) {
         half3 blur = 0.25h * (colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb +
@@ -513,7 +488,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 0.9);
     }
 
-    // 7. Optimized 8-Tap Dual-Ring Bloom
     if (u.bloomIntensity > 0.01) {
         constexpr float2 dirsInner[4] = {
             float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
@@ -534,17 +508,14 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (acc / 7.4h) * half(u.bloomIntensity * 0.9);
     }
 
-    // 8. Filmic Tonemap
     if (u.tonemap > 0.01) {
         col = mix(col, acesFilm(col * 1.08h), half(saturate(u.tonemap)));
     }
 
-    // 9. ColorMod GTA SA
     if (u.colormodIntensity > 0.005 || abs(u.colormodVibrance) > 0.005 || abs(u.colormodTemp) > 0.005) {
         col = applyColorMod(col, u.colormodIntensity, u.colormodVibrance, u.colormodTemp);
     }
 
-    // 10. Color Grading
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
         half3 graded = (col - 0.5h) * (1.0h + 0.18h * g) + 0.5h;
@@ -554,7 +525,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, saturate(graded), saturate(g * 0.8h));
     }
 
-    // 11. Saturation & Vignette
     col = mix(half3(getLuma(col)), col, half(u.saturation));
 
     if (u.vignette > 0.01) {
@@ -563,7 +533,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= 1.0h - half(u.vignette) * v * v * 0.7h;
     }
 
-    // 12. Dither Anti-Banding
     col += half((noise - 0.5) / 255.0);
 
     return half4(saturate(col), base.a);
@@ -629,7 +598,6 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         g_mtlH = h;
     }
 
-    // Tekstur dummy 4x4 jika depth belum tersedia agar binding fragment tetap valid
     if (!g_mtlDummyDepth) {
         MTLTextureDescriptor *dtd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:4 height:4 mipmapped:NO];
         dtd.usage = MTLTextureUsageShaderRead;
@@ -637,7 +605,6 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         g_mtlDummyDepth = [device newTextureWithDescriptor:dtd];
     }
 
-    // Alokasi salinan 3D Depth Buffer sesuai format & resolusi depth game
     if (capturedDepth) {
         NSUInteger dw = capturedDepth.width;
         NSUInteger dh = capturedDepth.height;
@@ -659,7 +626,6 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
 static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
     g_metalFrames++;
 
-    // Ambil depth texture terbaik yang ditangkap selama frame ini
     id<MTLTexture> capturedDepth = g_frameDepthTex;
     g_frameDepthTex = nil;
     g_frameMaxDepthArea = 0;
@@ -683,7 +649,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     bool hasValidDepth = (capturedDepth != nil && g_mtlDepthCopyTex != nil);
     g_depthActive = hasValidDepth;
 
-    // Salin layar bersih & 3D depth buffer via Blit Encoder
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
     if (!blit) return;
     [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -710,7 +675,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         g_fogIntensity, g_fogDensity, hasValidDepth ? 1.0f : 0.0f, g_depthDebug ? 1.0f : 0.0f
     };
 
-    // Pass 1: 3D SSAO & HUD Mask
     MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
     aoRPD.colorAttachments[0].texture = g_mtlAOTex;
     aoRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -724,7 +688,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [aoEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [aoEnc endEncoding];
 
-    // Pass 2: Composite
     MTLRenderPassDescriptor *compRPD = [rpdCls renderPassDescriptor];
     compRPD.colorAttachments[0].texture = targetTex;
     compRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -740,7 +703,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [compEnc endEncoding];
 
-    // Ping-pong pointer swap
     id<MTLTexture> tmp = g_mtlPrevTex;
     g_mtlPrevTex = g_mtlCopyTex;
     g_mtlCopyTex = tmp;
@@ -796,7 +758,6 @@ static IMP orig_presentDrawable = NULL;
 static IMP orig_presentDrawableAtTime = NULL;
 static IMP orig_presentDrawableAfterMin = NULL;
 
-// Hook alokasi tekstur Metal agar depth buffer bisa dibaca shader & tidak memoryless
 static id<MTLTexture> hooked_newTextureWithDescriptor(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     if (desc && IsDepthPixelFormat(desc.pixelFormat)) {
         desc.usage |= MTLTextureUsageShaderRead;
@@ -810,7 +771,6 @@ static id<MTLTexture> hooked_newTextureWithDescriptor(id self, SEL _cmd, MTLText
     return nil;
 }
 
-// Hook render pass encoder untuk memaksa GPU menyimpan depth attachment (MTLStoreActionStore)
 static id<MTLRenderCommandEncoder> hooked_renderCommandEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *desc) {
     if (desc && desc.depthAttachment && desc.depthAttachment.texture) {
         id<MTLTexture> dTex = desc.depthAttachment.texture;
