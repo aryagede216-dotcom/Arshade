@@ -19,13 +19,10 @@ static float g_saturation = 1.10f;
 static float g_vignette = 0.25f;
 static float g_sharpness = 0.30f;
 static float g_tonemap = 0.35f;
-// Parameter baru (v10)
-static float g_reflection = 0.35f;
-static float g_horizon = 0.38f;
-static float g_gloss = 0.35f;
-static float g_haze = 0.20f;
-static float g_clarity = 0.25f;
-static float g_skyBoost = 0.25f;
+// SSR
+static float g_ssr = 0.60f;
+static float g_ssrRange = 0.40f;
+static float g_ssrEdge = 0.28f;
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -34,7 +31,7 @@ static int g_lastH = 0;
 static char g_statusStr[64] = "Siap";
 static char g_debugBuffer[512] = "";
 
-// HARUS sama persis dengan struct Uniforms di shader (20 float = 80 byte)
+// HARUS sama persis dengan struct Uniforms di shader (16 float = 64 byte)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -47,13 +44,9 @@ struct ShaderUniforms {
     float sharpness;
     float tonemap;
     float timeSec;
-    float horizon;
-    float reflection;
-    float gloss;
-    float haze;
-    float clarity;
-    float skyBoost;
-    float pad0;
+    float ssrIntensity;
+    float ssrRange;
+    float ssrEdge;
     float pad1;
     float pad2;
 };
@@ -83,13 +76,9 @@ struct Uniforms {
     float sharpness;
     float tonemap;
     float timeSec;
-    float horizon;
-    float reflection;
-    float gloss;
-    float haze;
-    float clarity;
-    float skyBoost;
-    float pad0;
+    float ssrIntensity;
+    float ssrRange;
+    float ssrEdge;
     float pad1;
     float pad2;
 };
@@ -186,7 +175,6 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
     float3 src = base.rgb;
     float3 col = src;
     float srcLuma = getLuma(src);
-    float hy = clamp(u.horizon, 0.05, 0.90);
 
     // AO + blur bilateral kecil (AO texture setengah resolusi)
     if (u.aoIntensity > 0.01) {
@@ -212,12 +200,8 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * u.sharpness * 0.9;
     }
 
-    // Cincin sampel bersama: dipakai Bloom, Clarity, Kilau, dan Haze (16 tap, tanpa tap tambahan)
-    float3 bloomAcc = float3(0.0);
-    float3 avgNear = src;
-    float3 avgWide = src;
-    bool needRing = (u.bloomIntensity > 0.01) || (u.clarity > 0.01) || (u.gloss > 0.01) || (u.haze > 0.01);
-    if (needRing) {
+    // Bloom 16 tap (2 cincin x 8 arah), threshold lembut
+    if (u.bloomIntensity > 0.01) {
         float2 dirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
             float2( 0.7071,  0.7071), float2(-0.7071,  0.7071),
@@ -225,81 +209,76 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
         };
         float r1 = 5.0 * scale;
         float r2 = 13.0 * scale;
-        float3 sumNear = float3(0.0);
-        float3 sumWide = float3(0.0);
+        float3 acc = float3(0.0);
         for (int i = 0; i < 8; i++) {
             float3 c1 = colorTex.sample(s, clamp(uv + dirs[i] * r1 * texel, float2(0.002), float2(0.998))).rgb;
             float3 c2 = colorTex.sample(s, clamp(uv + dirs[i] * r2 * texel, float2(0.002), float2(0.998))).rgb;
-            sumNear += c1;
-            sumWide += c2;
-            bloomAcc += c1 * smoothstep(0.55, 0.95, getLuma(c1));
-            bloomAcc += c2 * smoothstep(0.55, 0.95, getLuma(c2)) * 0.8;
+            acc += c1 * smoothstep(0.55, 0.95, getLuma(c1));
+            acc += c2 * smoothstep(0.55, 0.95, getLuma(c2)) * 0.8;
         }
-        avgNear = sumNear / 8.0;
-        avgWide = sumWide / 8.0;
+        col += (acc / 16.0) * u.bloomIntensity * 0.9;
     }
 
-    // Bloom
-    if (u.bloomIntensity > 0.01) {
-        col += (bloomAcc / 16.0) * u.bloomIntensity * 0.9;
-    }
-
-    // Clarity (kesan HDR): kontras lokal radius besar, lebih kuat di midtone
-    if (u.clarity > 0.01) {
-        float3 detail = clamp(src - avgWide, -0.25, 0.25);
-        float mid = 1.0 - abs(srcLuma * 2.0 - 1.0);
-        col += detail * u.clarity * (0.5 + 0.5 * mid) * 1.2;
-    }
-
-    // Kilau mengkilap: titik yang lebih terang dari sekitarnya jadi glint, plus highlight dinaikkan
-    if (u.gloss > 0.01) {
-        float lumaNear = getLuma(avgNear);
-        float spike = max(srcLuma - lumaNear, 0.0);
-        float hi = smoothstep(0.55, 0.95, srcLuma);
-        float glint = smoothstep(0.02, 0.18, spike) * hi;
-        float tw = 0.75 + 0.25 * sin(u.timeSec * 3.0 + ignNoise(floor(in.position.xy / (3.0 * scale))) * 6.2831853);
-        col += float3(1.0, 0.98, 0.94) * glint * u.gloss * 0.9 * tw;
-        col += src * hi * u.gloss * 0.12;
-    }
-
-    // Reflection air: cermin vertikal terhadap garis horizon, hanya pada piksel berwarna biru/cyan
-    if (u.reflection > 0.01 && uv.y > hy + 0.01) {
-        float wb = saturate((src.b + 0.5 * src.g - 1.5 * src.r) * 2.5);
-        wb *= smoothstep(0.12, 0.30, srcLuma) * (1.0 - smoothstep(0.80, 0.97, srcLuma));
-        float below = smoothstep(hy + 0.01, hy + 0.07, uv.y);
-        float dist = saturate((uv.y - hy) / max(1.0 - hy, 0.1));
-        float fres = pow(1.0 - dist, 3.0);
-        float ripple = (sin(uv.y * 220.0 + u.timeSec * 1.6) + sin(uv.x * 90.0 - u.timeSec * 1.1)) * 0.0025 * (0.3 + dist);
-        float2 ruv = float2(uv.x + ripple, 2.0 * hy - uv.y);
-        float valid = smoothstep(0.25, 0.33, ruv.y);
-        ruv = clamp(ruv, float2(0.002), float2(0.998));
-        float k = u.reflection * wb * below * valid * (0.20 + 0.80 * fres);
-        if (k > 0.002) {
-            float hudAt = aoTex.sample(s, ruv).b;
-            k *= 1.0 - smoothstep(0.05, 0.35, hudAt);
-            float3 rc = colorTex.sample(s, ruv).rgb;
-            col = mix(col, rc, saturate(k * 0.85));
+    // SSR semu (tanpa depth buffer) untuk lantai mengkilap: dari tiap piksel, ray-march ke atas layar
+    // sampai ketemu tepi objek (perubahan kecerahan yang BERTAHAN, bukan sekadar garis pola ubin),
+    // anggap itu dasar objek, lalu cerminkan area di atasnya ke piksel ini.
+    // Pantulan makin buram dan pudar menjauhi dasar objek, dan ditambahkan di atas tekstur lantai (pola tetap terlihat).
+    if (u.ssrIntensity > 0.01 && srcLuma < 0.93 && uv.y > 0.12) {
+        float edgeThr = clamp(u.ssrEdge, 0.05, 0.60);
+        float maxRange = clamp(u.ssrRange, 0.05, 0.90);
+        float prevT = 0.0;
+        float hitT = -1.0;
+        for (int i = 1; i <= 8; i++) {
+            float t = maxRange * pow(float(i) / 8.0, 1.6);
+            float py = uv.y - t;
+            if (py < 0.01) break;
+            float lc = getLuma(colorTex.sample(s, float2(uv.x, py)).rgb);
+            if (abs(lc - srcLuma) > edgeThr) {
+                // konfirmasi: tepi harus bertahan sedikit ke atas agar garis tekstur tidak dianggap objek
+                float py2 = max(py - 0.012, 0.002);
+                float lc2 = getLuma(colorTex.sample(s, float2(uv.x, py2)).rgb);
+                if (abs(lc2 - srcLuma) > edgeThr * 0.7) { hitT = t; break; }
+            }
+            prevT = t;
         }
-    }
+        if (hitT > 0.0) {
+            float lo = prevT;
+            float hi = hitT;
+            for (int j = 0; j < 3; j++) {
+                float mid = 0.5 * (lo + hi);
+                float lm = getLuma(colorTex.sample(s, float2(uv.x, uv.y - mid)).rgb);
+                if (abs(lm - srcLuma) > edgeThr) hi = mid; else lo = mid;
+            }
+            float tb = hi;
 
-    // Haze atmosfer: pita kabut di sekitar garis horizon, dikurangi di area detail tajam
-    if (u.haze > 0.01) {
-        float t = (uv.y - hy) / 0.18;
-        float band = exp(-t * t);
-        float flatness = 1.0 - smoothstep(0.03, 0.14, abs(srcLuma - getLuma(avgNear)));
-        float3 hazeCol = float3(0.80, 0.91, 0.98);
-        col = mix(col, mix(col, hazeCol, 0.65), saturate(u.haze * band * (0.5 + 0.5 * flatness)));
-    }
+            // Kehalusan permukaan di piksel ini: bagian rata (isi ubin) memantul penuh, garis/tekstur kasar lebih lemah
+            float d2 = 2.0 * scale;
+            float Lr = getLuma(colorTex.sample(s, uv + float2( d2 * texel.x, 0.0)).rgb);
+            float Ll = getLuma(colorTex.sample(s, uv + float2(-d2 * texel.x, 0.0)).rgb);
+            float Lu = getLuma(colorTex.sample(s, uv + float2(0.0, -d2 * texel.y)).rgb);
+            float Ld = getLuma(colorTex.sample(s, uv + float2(0.0,  d2 * texel.y)).rgb);
+            float localDev = max(max(abs(Lr - srcLuma), abs(Ll - srcLuma)), max(abs(Lu - srcLuma), abs(Ld - srcLuma)));
+            float smoothSurf = 1.0 - smoothstep(0.04, 0.18, localDev);
+            float cool = saturate((src.b + 0.5 * src.g - 1.5 * src.r) * 2.5);
+            float refl0 = saturate(0.25 + 0.75 * smoothSurf + 0.25 * cool);
 
-    // Sky boost: warna dan kontras langit/awan di atas garis horizon
-    if (u.skyBoost > 0.01) {
-        float aboveH = 1.0 - smoothstep(hy - 0.02, hy + 0.04, uv.y);
-        float skyMask = aboveH * smoothstep(0.35, 0.55, srcLuma) * (0.4 + 0.6 * saturate((src.b - src.r) * 4.0));
-        float3 boosted = mix(col, col * float3(0.94, 1.0, 1.08), 0.8);
-        boosted = (boosted - 0.5) * 1.18 + 0.5;
-        float lb = getLuma(boosted);
-        boosted = mix(float3(lb), boosted, 1.2);
-        col = mix(col, saturate(boosted), saturate(u.skyBoost * skyMask));
+            float ripple = sin(uv.y * 180.0 + u.timeSec * 1.5) * 0.002 * cool * (0.2 + tb / maxRange);
+            float2 ruv = float2(uv.x + ripple, uv.y - 2.0 * tb);
+            float inside = smoothstep(0.0, 0.06, ruv.y);
+            float fres = pow(1.0 - saturate(tb / maxRange), 2.0);
+            float k = saturate(u.ssrIntensity * refl0 * (0.15 + 0.85 * fres) * inside);
+            if (k > 0.002) {
+                ruv = clamp(ruv, float2(0.002), float2(0.998));
+                float hudAt = aoTex.sample(s, ruv).b;
+                k *= 1.0 - smoothstep(0.05, 0.35, hudAt);
+                // buram horizontal, makin lebar jauh dari dasar objek
+                float br = texel.x * scale * (2.0 + 14.0 * saturate(tb / maxRange));
+                float3 rc = colorTex.sample(s, ruv).rgb * 0.4
+                          + (colorTex.sample(s, ruv + float2(br, 0.0)).rgb + colorTex.sample(s, ruv - float2(br, 0.0)).rgb) * 0.2
+                          + (colorTex.sample(s, ruv + float2(2.0 * br, 0.0)).rgb + colorTex.sample(s, ruv - float2(2.0 * br, 0.0)).rgb) * 0.1;
+                col = col * (1.0 - 0.35 * k) + rc * (k * 0.75);
+            }
+        }
     }
 
     // Tonemap filmic
@@ -427,12 +406,9 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     u.sharpness = g_sharpness;
     u.tonemap = g_tonemap;
     u.timeSec = (float)fmod((double)clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9, 1000.0);
-    u.horizon = g_horizon;
-    u.reflection = g_reflection;
-    u.gloss = g_gloss;
-    u.haze = g_haze;
-    u.clarity = g_clarity;
-    u.skyBoost = g_skyBoost;
+    u.ssrIntensity = g_ssr;
+    u.ssrRange = g_ssrRange;
+    u.ssrEdge = g_ssrEdge;
 
     MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
     aoRPD.colorAttachments[0].texture = g_mtlAOTex;
@@ -460,7 +436,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc endEncoding];
 
     g_drawnFrames++;
-    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v10 Pro");
+    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v13 SSR");
 }
 
 extern "C" {
@@ -473,13 +449,10 @@ extern "C" {
     __attribute__((visibility("default"))) void SetVignette(float val) { g_vignette = val; }
     __attribute__((visibility("default"))) void SetSharpness(float val) { g_sharpness = val; }
     __attribute__((visibility("default"))) void SetTonemap(float val) { g_tonemap = val; }
-    // Setter baru (v10)
-    __attribute__((visibility("default"))) void SetWaterReflection(float val) { g_reflection = val; }
-    __attribute__((visibility("default"))) void SetHorizon(float val) { g_horizon = val; }
-    __attribute__((visibility("default"))) void SetGloss(float val) { g_gloss = val; }
-    __attribute__((visibility("default"))) void SetHaze(float val) { g_haze = val; }
-    __attribute__((visibility("default"))) void SetClarity(float val) { g_clarity = val; }
-    __attribute__((visibility("default"))) void SetSkyBoost(float val) { g_skyBoost = val; }
+    // Setter SSR
+    __attribute__((visibility("default"))) void SetSSR(float val) { g_ssr = val; }
+    __attribute__((visibility("default"))) void SetSSRRange(float val) { g_ssrRange = val; }
+    __attribute__((visibility("default"))) void SetSSREdge(float val) { g_ssrEdge = val; }
     __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer), "Metal:%d | Draw:%d | %dx%d | %s", g_metalFrames, g_drawnFrames, g_lastW, g_lastH, g_statusStr);
         return g_debugBuffer;
