@@ -9,10 +9,15 @@
 #include <stdio.h>
 
 static bool g_shaderEnabled = false;
-static float g_aoIntensity = 1.35f;
-static float g_aoRadius = 1.10f;
-static float g_bloomIntensity = 0.35f;
-static float g_gradingIntensity = 0.85f;
+static float g_aoIntensity = 1.20f;
+static float g_aoRadius = 0.95f;
+static float g_bloomIntensity = 0.45f;
+static float g_gradingIntensity = 0.80f;
+// Parameter baru
+static float g_saturation = 1.10f;
+static float g_vignette = 0.25f;
+static float g_sharpness = 0.30f;
+static float g_tonemap = 0.35f;
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -21,6 +26,7 @@ static int g_lastH = 0;
 static char g_statusStr[64] = "Siap";
 static char g_debugBuffer[512] = "";
 
+// HARUS sama persis dengan struct Uniforms di shader (12 float = 48 byte)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -28,6 +34,10 @@ struct ShaderUniforms {
     float gradingIntensity;
     float resX;
     float resY;
+    float saturation;
+    float vignette;
+    float sharpness;
+    float tonemap;
     float pad0;
     float pad1;
 };
@@ -41,122 +51,207 @@ static id<MTLTexture> g_mtlAOTex = nil;
 static NSUInteger g_mtlW = 0;
 static NSUInteger g_mtlH = 0;
 
-static NSString* const kMetalShaderSource =
-    @"#include <metal_stdlib>\n"
-    @"using namespace metal;\n"
-    @"struct Uniforms {\n"
-    @"    float aoIntensity;\n"
-    @"    float aoRadius;\n"
-    @"    float bloomIntensity;\n"
-    @"    float gradingIntensity;\n"
-    @"    float resX;\n"
-    @"    float resY;\n"
-    @"    float pad0;\n"
-    @"    float pad1;\n"
-    @"};\n"
-    @"struct VertexOut {\n"
-    @"    float4 position [[position]];\n"
-    @"    float2 uv;\n"
-    @"};\n"
-    @"vertex VertexOut vs_main(uint vid [[vertex_id]]) {\n"
-    @"    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
-    @"    float2 uv[3]  = { float2(0.0, 1.0),  float2(2.0, 1.0),  float2(0.0, -1.0) };\n"
-    @"    VertexOut out;\n"
-    @"    out.position = float4(pos[vid], 0.0, 1.0);\n"
-    @"    out.uv = uv[vid];\n"
-    @"    return out;\n"
-    @"}\n"
-    @"inline float getLuma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
-    @"inline float ignNoise(float2 pos) {\n"
-    @"    return fract(52.9829189 * fract(dot(pos, float2(0.06711056, 0.00583715))));\n"
-    @"}\n"
-    // --- PASS 1: MXAO ---
-    @"fragment float4 fs_ao_pass(VertexOut in [[stage_in]],\n"
-    @"                           texture2d<float> colorTex [[texture(0)]],\n"
-    @"                           constant Uniforms& u [[buffer(0)]]) {\n"
-    @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
-    @"    float2 uv = in.uv;\n"
-    @"    float3 col = colorTex.sample(s, uv).rgb;\n"
-    @"    float centerLuma = getLuma(col);\n"
-    @"    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));\n"
-    @"    float nL = getLuma(colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb);\n"
-    @"    float nR = getLuma(colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb);\n"
-    @"    float nD = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);\n"
-    @"    float nU = getLuma(colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb);\n"
-    @"    float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)), max(abs(nD - centerLuma), abs(nU - centerLuma)));\n"
-    @"    float isHUD = (sharpEdge > 0.50) ? 1.0 : 0.0;\n"
-    @"    if (isHUD > 0.5 || u.aoIntensity <= 0.01) {\n"
-    @"        return float4(0.0, centerLuma, isHUD, 1.0);\n"
-    @"    }\n"
-    @"    float2 poisson[12] = {\n"
-    @"        float2(-0.326, -0.406), float2(-0.840, -0.074),\n"
-    @"        float2(-0.696,  0.457), float2(-0.203,  0.621),\n"
-    @"        float2( 0.962, -0.195), float2( 0.473, -0.480),\n"
-    @"        float2( 0.519,  0.767), float2( 0.185, -0.893),\n"
-    @"        float2( 0.507,  0.064), float2( 0.896,  0.412),\n"
-    @"        float2(-0.322, -0.933), float2(-0.792, -0.598)\n"
-    @"    };\n"
-    @"    float angle = ignNoise(in.position.xy) * 6.2831853;\n"
-    @"    float ca = cos(angle);\n"
-    @"    float sa = sin(angle);\n"
-    @"    float totalAO = 0.0;\n"
-    @"    float baseRadius = max(4.0, u.aoRadius * 22.0);\n"
-    @"    float normFactor = 1.0 / max(centerLuma + 0.15, 0.22);\n"
-    @"    for (int i = 0; i < 12; i++) {\n"
-    @"        float2 p = poisson[i];\n"
-    @"        float2 rotP = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);\n"
-    @"        float2 sampleUV = clamp(uv + rotP * texel * baseRadius, float2(0.002), float2(0.998));\n"
-    @"        float sampleLuma = getLuma(colorTex.sample(s, sampleUV).rgb);\n"
-    @"        float diff = (sampleLuma - centerLuma) * normFactor;\n"
-    @"        if (diff > 0.02) {\n"
-    @"            totalAO += smoothstep(0.02, 0.5, diff) * (1.0 - smoothstep(0.6, 1.3, diff));\n"
-    @"        }\n"
-    @"    }\n"
-    @"    totalAO = (totalAO / 12.0) * u.aoIntensity * 1.2;\n"
-    @"    float horizonFade = smoothstep(0.12, 0.48, uv.y);\n"
-    @"    float occlusion = clamp(totalAO * horizonFade, 0.0, 0.75);\n"
-    @"    return float4(occlusion, centerLuma, isHUD, 1.0);\n"
-    @"}\n"
-    // --- PASS 2: COMPOSITE (MXAO + BLOOM + GRADING ONLY) ---
-    @"fragment float4 fs_composite_pass(VertexOut in [[stage_in]],\n"
-    @"                                  texture2d<float> colorTex [[texture(0)]],\n"
-    @"                                  texture2d<float> aoTex [[texture(1)]],\n"
-    @"                                  constant Uniforms& u [[buffer(0)]]) {\n"
-    @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
-    @"    float2 uv = in.uv;\n"
-    @"    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));\n"
-    @"    float4 base = colorTex.sample(s, uv);\n"
-    @"    float3 col = base.rgb;\n"
-    @"    float4 aoCenterData = aoTex.sample(s, uv);\n"
-    @"    bool isHUD = (aoCenterData.b > 0.35);\n"
-    // 1. MXAO AMBIENT SHADOW
-    @"    if (!isHUD && u.aoIntensity > 0.01) {\n"
-    @"        float smoothAO = aoCenterData.r;\n"
-    @"        col *= (1.0 - smoothAO);\n"
-    @"    }\n"
-    // 2. BLOOM
-    @"    if (!isHUD && u.bloomIntensity > 0.01) {\n"
-    @"        float3 bSample = colorTex.sample(s, clamp(uv + texel * 4.0, float2(0.002), float2(0.998))).rgb;\n"
-    @"        float bLuma = getLuma(bSample);\n"
-    @"        if (bLuma > 0.65) {\n"
-    @"            col += bSample * u.bloomIntensity * 0.40;\n"
-    @"        }\n"
-    @"    }\n"
-    // 3. COLOR GRADING
-    @"    if (!isHUD && u.gradingIntensity > 0.01) {\n"
-    @"        float3 graded = clamp((col - 0.5) * (1.0 + 0.2 * u.gradingIntensity) + 0.5, 0.0, 1.0);\n"
-    @"        col = mix(col, graded, u.gradingIntensity * 0.80);\n"
-    @"    }\n"
-    @"    return float4(clamp(col, 0.0, 1.0), base.a);\n"
-    @"}\n";
+// Shader memakai raw string C++ supaya tidak perlu escape per baris.
+static const char kMetalShaderCStr[] = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms {
+    float aoIntensity;
+    float aoRadius;
+    float bloomIntensity;
+    float gradingIntensity;
+    float resX;
+    float resY;
+    float saturation;
+    float vignette;
+    float sharpness;
+    float tonemap;
+    float pad0;
+    float pad1;
+};
+
+struct VertexOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex VertexOut vs_main(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    float2 uv[3]  = { float2(0.0, 1.0),  float2(2.0, 1.0),  float2(0.0, -1.0) };
+    VertexOut out;
+    out.position = float4(pos[vid], 0.0, 1.0);
+    out.uv = uv[vid];
+    return out;
+}
+
+inline float getLuma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+
+inline float ignNoise(float2 pos) {
+    return fract(52.9829189 * fract(dot(pos, float2(0.06711056, 0.00583715))));
+}
+
+inline float3 acesFilm(float3 x) {
+    float a = 2.51;
+    float b = 0.03;
+    float c = 2.43;
+    float d = 0.59;
+    float e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+// PASS 1: AO berbasis luminance (16 sample spiral)
+fragment float4 fs_ao_pass(VertexOut in [[stage_in]],
+                           texture2d<float> colorTex [[texture(0)]],
+                           constant Uniforms& u [[buffer(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float3 col = colorTex.sample(s, uv).rgb;
+    float centerLuma = getLuma(col);
+    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
+
+    float nL = getLuma(colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
+    float nR = getLuma(colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb);
+    float nD = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
+    float nU = getLuma(colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb);
+    float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)),
+                          max(abs(nD - centerLuma), abs(nU - centerLuma)));
+    float isHUD = (sharpEdge > 0.50) ? 1.0 : 0.0;
+
+    if (isHUD > 0.5 || u.aoIntensity <= 0.01) {
+        return float4(0.0, centerLuma, isHUD, 1.0);
+    }
+
+    float scale = max(u.resY, 1.0) / 1080.0;
+    float baseRadius = max(4.0, u.aoRadius * 22.0 * scale);
+    float normFactor = 1.0 / max(centerLuma + 0.15, 0.22);
+    float angle0 = ignNoise(in.position.xy) * 6.2831853;
+
+    float totalAO = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float r = sqrt((float(i) + 0.5) / 16.0);
+        float th = float(i) * 2.3999632 + angle0;
+        float2 offs = float2(cos(th), sin(th)) * r;
+        float2 sUV = clamp(uv + offs * texel * baseRadius, float2(0.002), float2(0.998));
+        float sLuma = getLuma(colorTex.sample(s, sUV).rgb);
+        float diff = (sLuma - centerLuma) * normFactor;
+        if (diff > 0.02) {
+            float w = smoothstep(0.02, 0.5, diff) * (1.0 - smoothstep(0.6, 1.3, diff));
+            totalAO += w * (1.0 - 0.5 * r);
+        }
+    }
+    totalAO = (totalAO / 16.0) * u.aoIntensity * 1.3;
+    float horizonFade = smoothstep(0.12, 0.48, uv.y);
+    float occlusion = clamp(totalAO * horizonFade, 0.0, 0.75);
+    return float4(occlusion, centerLuma, isHUD, 1.0);
+}
+
+// PASS 2: komposit (AO blur, sharpen, bloom, tonemap, grading, saturasi, vignette)
+fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
+                                  texture2d<float> colorTex [[texture(0)]],
+                                  texture2d<float> aoTex [[texture(1)]],
+                                  constant Uniforms& u [[buffer(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
+    float scale = max(u.resY, 1.0) / 1080.0;
+
+    float4 base = colorTex.sample(s, uv);
+    float4 aoC = aoTex.sample(s, uv);
+    if (aoC.b > 0.35) return base;
+
+    float3 src = base.rgb;
+    float3 col = src;
+
+    // AO + blur bilateral kecil (AO texture setengah resolusi, jadi offset 3 texel penuh)
+    if (u.aoIntensity > 0.01) {
+        float2 o4[4] = { float2(3.0, 0.0), float2(-3.0, 0.0), float2(0.0, 3.0), float2(0.0, -3.0) };
+        float ao = aoC.r;
+        float wsum = 1.0;
+        for (int i = 0; i < 4; i++) {
+            float4 a = aoTex.sample(s, uv + o4[i] * texel);
+            float w = (a.b > 0.35) ? 0.0 : exp(-abs(a.g - aoC.g) * 12.0);
+            ao += a.r * w;
+            wsum += w;
+        }
+        col *= (1.0 - ao / wsum);
+    }
+
+    // Sharpen adaptif
+    if (u.sharpness > 0.01) {
+        float3 blur = 0.25 * (colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb +
+                              colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb +
+                              colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb +
+                              colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
+        float3 detail = clamp(src - blur, -0.15, 0.15);
+        col += detail * u.sharpness * 0.9;
+    }
+
+    // Bloom 16 tap (2 cincin x 8 arah)
+    if (u.bloomIntensity > 0.01) {
+        float2 dirs[8] = {
+            float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
+            float2( 0.7071,  0.7071), float2(-0.7071,  0.7071),
+            float2( 0.7071, -0.7071), float2(-0.7071, -0.7071)
+        };
+        float r1 = 5.0 * scale;
+        float r2 = 13.0 * scale;
+        float3 acc = float3(0.0);
+        for (int i = 0; i < 8; i++) {
+            float3 c1 = colorTex.sample(s, clamp(uv + dirs[i] * r1 * texel, float2(0.002), float2(0.998))).rgb;
+            float3 c2 = colorTex.sample(s, clamp(uv + dirs[i] * r2 * texel, float2(0.002), float2(0.998))).rgb;
+            acc += c1 * smoothstep(0.55, 0.95, getLuma(c1));
+            acc += c2 * smoothstep(0.55, 0.95, getLuma(c2)) * 0.8;
+        }
+        float3 bloom = acc / 16.0;
+        col += bloom * u.bloomIntensity * 0.9;
+    }
+
+    // Tonemap filmic
+    if (u.tonemap > 0.01) {
+        col = mix(col, acesFilm(col * 1.08), saturate(u.tonemap));
+    }
+
+    // Color grading
+    if (u.gradingIntensity > 0.01) {
+        float g = u.gradingIntensity;
+        float3 graded = (col - 0.5) * (1.0 + 0.18 * g) + 0.5;
+        float l = getLuma(col);
+        float3 tint = mix(float3(0.96, 1.0, 1.05), float3(1.04, 1.0, 0.95), smoothstep(0.25, 0.75, l));
+        graded *= mix(float3(1.0), tint, saturate(0.5 * g));
+        col = mix(col, saturate(graded), saturate(g * 0.8));
+    }
+
+    // Saturasi
+    float lumaNow = getLuma(col);
+    col = mix(float3(lumaNow), col, u.saturation);
+
+    // Vignette
+    if (u.vignette > 0.01) {
+        float d = length((uv - 0.5) * 1.4142);
+        float v = smoothstep(0.35, 1.0, d);
+        col *= 1.0 - u.vignette * v * v * 0.7;
+    }
+
+    // Dither anti banding
+    col += (ignNoise(in.position.xy + 17.0) - 0.5) / 255.0;
+
+    return float4(saturate(col), base.a);
+}
+)METAL";
 
 static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
     if (!device || format == MTLPixelFormatInvalid || w < 4 || h < 4) return false;
 
     if (!g_aoPipeline || !g_compPipeline || g_mtlFormat != format) {
         NSError *err = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:kMetalShaderSource options:nil error:&err];
-        if (!lib) return false;
+        NSString *src = [NSString stringWithUTF8String:kMetalShaderCStr];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        if (!lib) {
+            snprintf(g_statusStr, sizeof(g_statusStr), "Shader gagal compile");
+            if (err) NSLog(@"[SSAO_Mod] Shader error: %@", err);
+            return false;
+        }
         id<MTLFunction> vs = [lib newFunctionWithName:@"vs_main"];
         id<MTLFunction> fsAO = [lib newFunctionWithName:@"fs_ao_pass"];
         id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_composite_pass"];
@@ -232,6 +327,10 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     u.gradingIntensity = g_gradingIntensity;
     u.resX = (float)w;
     u.resY = (float)h;
+    u.saturation = g_saturation;
+    u.vignette = g_vignette;
+    u.sharpness = g_sharpness;
+    u.tonemap = g_tonemap;
     u.pad0 = 0.0f;
     u.pad1 = 0.0f;
 
@@ -261,7 +360,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc endEncoding];
 
     g_drawnFrames++;
-    snprintf(g_statusStr, sizeof(g_statusStr), "Metal v8.4 Clean");
+    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v9 Pro");
 }
 
 extern "C" {
@@ -270,6 +369,11 @@ extern "C" {
     __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_aoRadius = val; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float val) { g_bloomIntensity = val; }
     __attribute__((visibility("default"))) void SetGradingIntensity(float val) { g_gradingIntensity = val; }
+    // Setter baru
+    __attribute__((visibility("default"))) void SetSaturation(float val) { g_saturation = val; }
+    __attribute__((visibility("default"))) void SetVignette(float val) { g_vignette = val; }
+    __attribute__((visibility("default"))) void SetSharpness(float val) { g_sharpness = val; }
+    __attribute__((visibility("default"))) void SetTonemap(float val) { g_tonemap = val; }
     __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer), "Metal:%d | Draw:%d | %dx%d | %s", g_metalFrames, g_drawnFrames, g_lastW, g_lastH, g_statusStr);
         return g_debugBuffer;
