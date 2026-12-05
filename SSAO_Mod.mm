@@ -7,8 +7,6 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
-#include <math.h>
-#include <time.h>
 
 static bool g_shaderEnabled = false;
 static float g_aoIntensity = 1.20f;
@@ -19,10 +17,12 @@ static float g_saturation = 1.10f;
 static float g_vignette = 0.25f;
 static float g_sharpness = 0.30f;
 static float g_tonemap = 0.35f;
-// SSR
-static float g_ssr = 0.60f;
-static float g_ssrRange = 0.40f;
-static float g_ssrEdge = 0.28f;
+
+// Parameter Motion Blur
+static float g_motionBlur = 0.45f;
+static float g_velX = 0.0f;
+static float g_velY = 0.0f;
+static float g_speedFactor = 0.0f;
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -31,7 +31,7 @@ static int g_lastH = 0;
 static char g_statusStr[64] = "Siap";
 static char g_debugBuffer[512] = "";
 
-// HARUS sama persis dengan struct Uniforms di shader (16 float = 64 byte)
+// HARUS sama persis dengan struct Uniforms di shader (16 float = 64 byte, kelipatan 16 byte)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -43,12 +43,12 @@ struct ShaderUniforms {
     float vignette;
     float sharpness;
     float tonemap;
-    float timeSec;
-    float ssrIntensity;
-    float ssrRange;
-    float ssrEdge;
+    float motionBlur;
+    float velX;
+    float velY;
+    float speedFactor;
+    float pad0;
     float pad1;
-    float pad2;
 };
 
 static id<MTLDevice> g_mtlDevice = nil;
@@ -56,9 +56,11 @@ static id<MTLRenderPipelineState> g_aoPipeline = nil;
 static id<MTLRenderPipelineState> g_compPipeline = nil;
 static MTLPixelFormat g_mtlFormat = MTLPixelFormatInvalid;
 static id<MTLTexture> g_mtlCopyTex = nil;
+static id<MTLTexture> g_mtlPrevTex = nil;
 static id<MTLTexture> g_mtlAOTex = nil;
 static NSUInteger g_mtlW = 0;
 static NSUInteger g_mtlH = 0;
+static bool g_hasPrevFrame = false;
 
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -75,12 +77,12 @@ struct Uniforms {
     float vignette;
     float sharpness;
     float tonemap;
-    float timeSec;
-    float ssrIntensity;
-    float ssrRange;
-    float ssrEdge;
+    float motionBlur;
+    float velX;
+    float velY;
+    float speedFactor;
+    float pad0;
     float pad1;
-    float pad2;
 };
 
 struct VertexOut {
@@ -158,10 +160,11 @@ fragment float4 fs_ao_pass(VertexOut in [[stage_in]],
     return float4(occlusion, centerLuma, isHUD, 1.0);
 }
 
-// PASS 2: komposit
+// PASS 2: komposit (Motion Blur, AO, sharpen, bloom, tonemap, grading, saturasi, vignette)
 fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
                                   texture2d<float> colorTex [[texture(0)]],
                                   texture2d<float> aoTex [[texture(1)]],
+                                  texture2d<float> prevTex [[texture(2)]],
                                   constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
@@ -170,13 +173,56 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
 
     float4 base = colorTex.sample(s, uv);
     float4 aoC = aoTex.sample(s, uv);
+    // Lindungi HUD/teks tajam agar tidak ikut blur
     if (aoC.b > 0.35) return base;
 
     float3 src = base.rgb;
     float3 col = src;
-    float srcLuma = getLuma(src);
 
-    // AO + blur bilateral kecil (AO texture setengah resolusi)
+    // MOTION BLUR ALA RESHADE (Directional Camera Blur + Radial Speed Blur + Temporal Blend)
+    if (u.motionBlur > 0.01) {
+        float2 centerDir = (uv - 0.5);
+        float radialMask = smoothstep(0.12, 0.85, length(centerDir));
+
+        // Gabungan vektor rotasi kamera (velX, velY) dan tarikan radial saat kecepatan tinggi
+        float2 blurVec = float2(u.velX, u.velY) * 0.045
+                       + centerDir * (u.speedFactor * 0.055 * radialMask);
+        blurVec *= u.motionBlur;
+
+        // Batasi panjang vektor agar tidak merusak gambar saat gerakan ekstrem
+        float vecLen = length(blurVec);
+        if (vecLen > 0.08) {
+            blurVec = (blurVec / vecLen) * 0.08;
+            vecLen = 0.08;
+        }
+
+        float3 mbAccum = col;
+        float mbWeight = 1.0;
+        float jitter = ignNoise(in.position.xy) - 0.5;
+
+        // 10-tap directional streak sampling dengan pengecekan HUD
+        if (vecLen > 0.0005) {
+            for (int i = 1; i <= 10; i++) {
+                float t = (float(i) + jitter * 0.6) / 10.0;
+                float2 sampleUV = clamp(uv - blurVec * t, float2(0.002), float2(0.998));
+                float isSampleHUD = aoTex.sample(s, sampleUV).b;
+                if (isSampleHUD <= 0.35) {
+                    float w = 1.0 - (t * 0.65);
+                    mbAccum += colorTex.sample(s, sampleUV).rgb * w;
+                    mbWeight += w;
+                }
+            }
+            col = mbAccum / mbWeight;
+        }
+
+        // Temporal Frame Accumulation (kehalusan antar-frame seperti ReShade Frame Blending)
+        float3 prevCol = prevTex.sample(s, uv).rgb;
+        float frameDiff = clamp(length(src - prevCol) * 2.5, 0.0, 1.0);
+        float temporalFactor = saturate(u.motionBlur * 0.38 * (0.35 + 0.65 * frameDiff));
+        col = mix(col, prevCol, temporalFactor);
+    }
+
+    // AO + blur bilateral kecil
     if (u.aoIntensity > 0.01) {
         float2 o4[4] = { float2(3.0, 0.0), float2(-3.0, 0.0), float2(0.0, 3.0), float2(0.0, -3.0) };
         float ao = aoC.r;
@@ -200,7 +246,7 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * u.sharpness * 0.9;
     }
 
-    // Bloom 16 tap (2 cincin x 8 arah), threshold lembut
+    // Bloom 16 tap
     if (u.bloomIntensity > 0.01) {
         float2 dirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
@@ -216,69 +262,8 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
             acc += c1 * smoothstep(0.55, 0.95, getLuma(c1));
             acc += c2 * smoothstep(0.55, 0.95, getLuma(c2)) * 0.8;
         }
-        col += (acc / 16.0) * u.bloomIntensity * 0.9;
-    }
-
-    // SSR semu (tanpa depth buffer) untuk lantai mengkilap: dari tiap piksel, ray-march ke atas layar
-    // sampai ketemu tepi objek (perubahan kecerahan yang BERTAHAN, bukan sekadar garis pola ubin),
-    // anggap itu dasar objek, lalu cerminkan area di atasnya ke piksel ini.
-    // Pantulan makin buram dan pudar menjauhi dasar objek, dan ditambahkan di atas tekstur lantai (pola tetap terlihat).
-    if (u.ssrIntensity > 0.01 && srcLuma < 0.93 && uv.y > 0.12) {
-        float edgeThr = clamp(u.ssrEdge, 0.05, 0.60);
-        float maxRange = clamp(u.ssrRange, 0.05, 0.90);
-        float prevT = 0.0;
-        float hitT = -1.0;
-        for (int i = 1; i <= 8; i++) {
-            float t = maxRange * pow(float(i) / 8.0, 1.6);
-            float py = uv.y - t;
-            if (py < 0.01) break;
-            float lc = getLuma(colorTex.sample(s, float2(uv.x, py)).rgb);
-            if (abs(lc - srcLuma) > edgeThr) {
-                // konfirmasi: tepi harus bertahan sedikit ke atas agar garis tekstur tidak dianggap objek
-                float py2 = max(py - 0.012, 0.002);
-                float lc2 = getLuma(colorTex.sample(s, float2(uv.x, py2)).rgb);
-                if (abs(lc2 - srcLuma) > edgeThr * 0.7) { hitT = t; break; }
-            }
-            prevT = t;
-        }
-        if (hitT > 0.0) {
-            float lo = prevT;
-            float hi = hitT;
-            for (int j = 0; j < 3; j++) {
-                float mid = 0.5 * (lo + hi);
-                float lm = getLuma(colorTex.sample(s, float2(uv.x, uv.y - mid)).rgb);
-                if (abs(lm - srcLuma) > edgeThr) hi = mid; else lo = mid;
-            }
-            float tb = hi;
-
-            // Kehalusan permukaan di piksel ini: bagian rata (isi ubin) memantul penuh, garis/tekstur kasar lebih lemah
-            float d2 = 2.0 * scale;
-            float Lr = getLuma(colorTex.sample(s, uv + float2( d2 * texel.x, 0.0)).rgb);
-            float Ll = getLuma(colorTex.sample(s, uv + float2(-d2 * texel.x, 0.0)).rgb);
-            float Lu = getLuma(colorTex.sample(s, uv + float2(0.0, -d2 * texel.y)).rgb);
-            float Ld = getLuma(colorTex.sample(s, uv + float2(0.0,  d2 * texel.y)).rgb);
-            float localDev = max(max(abs(Lr - srcLuma), abs(Ll - srcLuma)), max(abs(Lu - srcLuma), abs(Ld - srcLuma)));
-            float smoothSurf = 1.0 - smoothstep(0.04, 0.18, localDev);
-            float cool = saturate((src.b + 0.5 * src.g - 1.5 * src.r) * 2.5);
-            float refl0 = saturate(0.25 + 0.75 * smoothSurf + 0.25 * cool);
-
-            float ripple = sin(uv.y * 180.0 + u.timeSec * 1.5) * 0.002 * cool * (0.2 + tb / maxRange);
-            float2 ruv = float2(uv.x + ripple, uv.y - 2.0 * tb);
-            float inside = smoothstep(0.0, 0.06, ruv.y);
-            float fres = pow(1.0 - saturate(tb / maxRange), 2.0);
-            float k = saturate(u.ssrIntensity * refl0 * (0.15 + 0.85 * fres) * inside);
-            if (k > 0.002) {
-                ruv = clamp(ruv, float2(0.002), float2(0.998));
-                float hudAt = aoTex.sample(s, ruv).b;
-                k *= 1.0 - smoothstep(0.05, 0.35, hudAt);
-                // buram horizontal, makin lebar jauh dari dasar objek
-                float br = texel.x * scale * (2.0 + 14.0 * saturate(tb / maxRange));
-                float3 rc = colorTex.sample(s, ruv).rgb * 0.4
-                          + (colorTex.sample(s, ruv + float2(br, 0.0)).rgb + colorTex.sample(s, ruv - float2(br, 0.0)).rgb) * 0.2
-                          + (colorTex.sample(s, ruv + float2(2.0 * br, 0.0)).rgb + colorTex.sample(s, ruv - float2(2.0 * br, 0.0)).rgb) * 0.1;
-                col = col * (1.0 - 0.35 * k) + rc * (k * 0.75);
-            }
-        }
+        float3 bloom = acc / 16.0;
+        col += bloom * u.bloomIntensity * 0.9;
     }
 
     // Tonemap filmic
@@ -350,7 +335,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         g_mtlFormat = format;
     }
 
-    if (!g_mtlCopyTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h || g_mtlCopyTex.pixelFormat != format) {
+    if (!g_mtlCopyTex || !g_mtlPrevTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h || g_mtlCopyTex.pixelFormat != format) {
         Class tdCls = objc_getClass("MTLTextureDescriptor");
         if (!tdCls) return false;
 
@@ -358,6 +343,8 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         g_mtlCopyTex = [device newTextureWithDescriptor:td];
+        g_mtlPrevTex = [device newTextureWithDescriptor:td];
+        g_hasPrevFrame = false;
 
         MTLTextureDescriptor *aoTd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w/2 height:h/2 mipmapped:NO];
         aoTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
@@ -367,7 +354,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         g_mtlW = w;
         g_mtlH = h;
     }
-    return (g_aoPipeline != nil && g_compPipeline != nil && g_mtlCopyTex != nil && g_mtlAOTex != nil);
+    return (g_aoPipeline != nil && g_compPipeline != nil && g_mtlCopyTex != nil && g_mtlPrevTex != nil && g_mtlAOTex != nil);
 }
 
 static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
@@ -392,9 +379,14 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     if (!blit) return;
     [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
                sourceSize:MTLSizeMake(w,h,1) toTexture:g_mtlCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    if (!g_hasPrevFrame) {
+        [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                   sourceSize:MTLSizeMake(w,h,1) toTexture:g_mtlPrevTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        g_hasPrevFrame = true;
+    }
     [blit endEncoding];
 
-    ShaderUniforms u = {};
+    ShaderUniforms u;
     u.aoIntensity = g_aoIntensity;
     u.aoRadius = g_aoRadius;
     u.bloomIntensity = g_bloomIntensity;
@@ -405,10 +397,12 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     u.vignette = g_vignette;
     u.sharpness = g_sharpness;
     u.tonemap = g_tonemap;
-    u.timeSec = (float)fmod((double)clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9, 1000.0);
-    u.ssrIntensity = g_ssr;
-    u.ssrRange = g_ssrRange;
-    u.ssrEdge = g_ssrEdge;
+    u.motionBlur = g_motionBlur;
+    u.velX = g_velX;
+    u.velY = g_velY;
+    u.speedFactor = g_speedFactor;
+    u.pad0 = 0.0f;
+    u.pad1 = 0.0f;
 
     MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
     aoRPD.colorAttachments[0].texture = g_mtlAOTex;
@@ -431,16 +425,28 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc setRenderPipelineState:g_compPipeline];
     [compEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
     [compEnc setFragmentTexture:g_mtlAOTex atIndex:1];
+    [compEnc setFragmentTexture:g_mtlPrevTex atIndex:2];
     [compEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
     [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [compEnc endEncoding];
 
+    // Simpan frame bersih saat ini untuk digunakan sebagai riwayat di frame berikutnya
+    id<MTLBlitCommandEncoder> blitNext = [cmdBuf blitCommandEncoder];
+    if (blitNext) {
+        [blitNext copyFromTexture:g_mtlCopyTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                       sourceSize:MTLSizeMake(w,h,1) toTexture:g_mtlPrevTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        [blitNext endEncoding];
+    }
+
     g_drawnFrames++;
-    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v13 SSR");
+    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v10 MotionBlur");
 }
 
 extern "C" {
-    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled) { g_shaderEnabled = enabled; }
+    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled) {
+        g_shaderEnabled = enabled;
+        if (!enabled) g_hasPrevFrame = false;
+    }
     __attribute__((visibility("default"))) void SetSSAOIntensity(float val) { g_aoIntensity = val; }
     __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_aoRadius = val; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float val) { g_bloomIntensity = val; }
@@ -449,10 +455,12 @@ extern "C" {
     __attribute__((visibility("default"))) void SetVignette(float val) { g_vignette = val; }
     __attribute__((visibility("default"))) void SetSharpness(float val) { g_sharpness = val; }
     __attribute__((visibility("default"))) void SetTonemap(float val) { g_tonemap = val; }
-    // Setter SSR
-    __attribute__((visibility("default"))) void SetSSR(float val) { g_ssr = val; }
-    __attribute__((visibility("default"))) void SetSSRRange(float val) { g_ssrRange = val; }
-    __attribute__((visibility("default"))) void SetSSREdge(float val) { g_ssrEdge = val; }
+    __attribute__((visibility("default"))) void SetMotionBlur(float val) { g_motionBlur = val; }
+    __attribute__((visibility("default"))) void SetMotionVelocity(float vx, float vy, float speed) {
+        g_velX = vx;
+        g_velY = vy;
+        g_speedFactor = speed;
+    }
     __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer), "Metal:%d | Draw:%d | %dx%d | %s", g_metalFrames, g_drawnFrames, g_lastW, g_lastH, g_statusStr);
         return g_debugBuffer;
