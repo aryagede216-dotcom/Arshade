@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <time.h>
 
 // ============================================================================
 // State & Uniforms
@@ -91,7 +92,7 @@ static id<MTLTexture>             g_mtlAOTex     = nil;
 static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 static bool                       g_hasPrevFrame = false;
-static CFTimeInterval             g_startTime    = 0.0;
+static double                     g_startTime    = 0.0;
 
 // ============================================================================
 // Metal Shader (16 Efek FP16 Optimized + HUD Protection)
@@ -431,7 +432,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             half maxC = max(col.r, max(col.g, col.b));
             half minC = min(col.r, min(col.g, col.b));
             half sat  = maxC - minC;
-            // Aspal umumnya memiliki saturasi rendah
             half neutralRoad = 1.0h - smoothstep(0.12h, 0.38h, sat);
             float reflSpread = (0.04 + (noise - 0.5) * 0.015) * scale;
             float2 reflUV1 = clamp(float2(uv.x, uv.y - reflSpread), float2(0.002), float2(0.998));
@@ -514,7 +514,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             float2 sUV = clamp(curUV, float2(0.002), float2(0.998));
             half3 sc = colorTex.sample(s, sUV).rgb;
             half sl = getLuma(sc);
-            // Fokus pada cahaya langit atas agar tidak menarik objek tanah gelap
             half skyWeight = half(1.0 - smoothstep(0.32, 0.68, sUV.y));
             if (!isHUDPixel(colorTex, s, sUV, texel, sl)) {
                 rayAcc += sc * smoothstep(0.68h, 0.96h, sl) * skyWeight * half(decay);
@@ -667,8 +666,11 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     Class rpdCls = objc_getClass("MTLRenderPassDescriptor");
     if (!rpdCls) return;
 
-    if (g_startTime <= 0.0) g_startTime = CACurrentMediaTime();
-    g_timeSec = (float)(CACurrentMediaTime() - g_startTime);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double nowSec = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    if (g_startTime <= 0.0) g_startTime = nowSec;
+    g_timeSec = (float)(nowSec - g_startTime);
 
     bool runAOPass = (g_aoIntensity > 0.01f);
     bool runMBlur  = (g_motionBlur > 0.01f);
