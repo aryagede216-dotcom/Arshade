@@ -40,8 +40,6 @@ static float g_colormodIntensity   = 0.60f;
 static float g_colormodVibrance    = 0.30f;
 static float g_colormodTemp        = 0.08f;
 
-// Kamera 3D. CATATAN: g_camPosZ berisi TINGGI kamera di atas tanah (bukan Z absolut),
-// dihitung oleh Lua, dipakai untuk memproyeksikan sinar layar ke bidang jalan.
 static float g_camPosX = 0.0f, g_camPosY = 0.0f, g_camPosZ = 2.0f;
 static float g_camFwdX = 0.0f, g_camFwdY = 1.0f, g_camFwdZ = 0.0f;
 static float g_camUpX  = 0.0f, g_camUpY  = 0.0f, g_camUpZ  = 1.0f;
@@ -305,7 +303,6 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // Lebih kuat dari sebelumnya dan tidak lagi dimatikan di separuh atas layar (hanya langit paling atas diredam)
     totalAO = (totalAO / 12.0h) * half(u.aoIntensity * 1.55);
     half horizonFade = half(smoothstep(0.03, 0.20, uv.y));
     half occlusion = clamp(totalAO * horizonFade, 0.0h, 0.70h);
@@ -345,7 +342,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
               : base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 2. Chromatic Aberration: kanal merah dan biru bergeser berlawanan arah, makin besar ke tepi layar.
+    // 2. Chromatic Aberration
     if (u.caIntensity > 0.005) {
         float2 radial = uv - 0.5;
         float r2 = dot(radial, radial);
@@ -413,67 +410,77 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= (1.0h - ao / wsum);
     }
 
-    // 5. Wet Asphalt Sheen: aspal basah + genangan yang memantulkan langit/bangunan.
+    // 5. Wet Asphalt Sheen (2D Screen-Space): bekerja langsung di ruang layar seperti AO,
+    //    mendeteksi permukaan jalan rata di paruh bawah layar (uv.y > horizon) dan memantulkan
+    //    bagian atas layar ke jalan secara tegak (tidak pernah terbalik ke langit).
     if (u.wetIntensity > 0.01) {
-        float3 camFwd = normalize(float3(u.camFwdX, u.camFwdY, u.camFwdZ));
-        float3 camRight = cross(camFwd, float3(u.camUpX, u.camUpY, u.camUpZ));
-        float rLen = length(camRight);
-        camRight = (rLen > 1e-4) ? (camRight / rLen) : float3(1.0, 0.0, 0.0);
-        float3 camUp = cross(camRight, camFwd);
+        const float horizonY = 0.46;
+        float groundMask = smoothstep(horizonY, horizonY + 0.09, uv.y);
 
-        constexpr float tanHalfFov = 0.62;
-        float ndcX = (uv.x * 2.0 - 1.0) * aspect * tanHalfFov;
-        float ndcY = (1.0 - uv.y * 2.0) * tanHalfFov;
-        float3 rayDir = normalize(camFwd + camRight * ndcX + camUp * ndcY);
-
-        float groundW = smoothstep(0.03, 0.09, -rayDir.z);
-        if (groundW > 0.01) {
-            float camH = clamp(u.camPosZ, 0.8, 30.0);
-            float groundDist = camH / max(-rayDir.z, 0.03);
-            float distFade = 1.0 - smoothstep(30.0, 90.0, groundDist);
-
+        if (groundMask > 0.01) {
             half3 bc = base.rgb;
             half maxC = max(bc.r, max(bc.g, bc.b));
             half minC = min(bc.r, min(bc.g, bc.b));
-            half lowSat = 1.0h - smoothstep(0.16h, 0.36h, maxC - minC);
-            half roadLuma = smoothstep(0.07h, 0.17h, baseLuma) * (1.0h - smoothstep(0.62h, 0.82h, baseLuma));
-            float roadMask = float(lowSat * roadLuma) * groundW * distFade;
+            half chroma = maxC - minC;
+            half lowSat = 1.0h - smoothstep(0.11h, 0.26h, chroma);
+            half roadLuma = smoothstep(0.06h, 0.14h, baseLuma) * (1.0h - smoothstep(0.56h, 0.74h, baseLuma));
+
+            // Filter permukaan datar (seperti AO): menahan tepi tajam karakter, mobil, tiang, & trotoar
+            half lL = getLuma(colorTex.sample(s, uv + float2(-texel.x * 2.0, 0.0)).rgb);
+            half lR = getLuma(colorTex.sample(s, uv + float2( texel.x * 2.0, 0.0)).rgb);
+            half lU = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y * 2.0)).rgb);
+            half lD = getLuma(colorTex.sample(s, uv + float2(0.0,  texel.y * 2.0)).rgb);
+            half localContrast = max(abs(lL - lR), abs(lU - lD)) + abs(baseLuma - 0.25h * (lL + lR + lU + lD));
+            half flatMask = 1.0h - smoothstep(0.06h, 0.18h, localContrast);
+
+            float roadMask = float(lowSat * roadLuma * flatMask) * groundMask;
 
             if (roadMask > 0.01) {
-                float2 wxy = float2(u.camPosX, u.camPosY) + rayDir.xy * groundDist;
-                float n1 = sin(wxy.x * 0.21 + sin(wxy.y * 0.17) * 1.3);
-                float n2 = sin(wxy.y * 0.19 - cos(wxy.x * 0.15) * 1.3);
-                float n3 = sin((wxy.x + wxy.y) * 0.43);
-                float field = (n1 + n2) * 0.35 + n3 * 0.15;
-                float puddle = smoothstep(-0.10, 0.35, field);
+                float perspY = clamp((uv.y - horizonY) / (1.0 - horizonY), 0.02, 1.0);
+                float invDepth = 1.0 / (perspY + 0.06);
+                float2 roadCoord = float2((uv.x - 0.5) * aspect * invDepth, invDepth);
 
-                float damp = roadMask * u.wetIntensity;
-                col *= half(1.0 - saturate(damp * (0.16 + 0.16 * puddle)));
+                float p1 = sin(roadCoord.x * 2.4 + sin(roadCoord.y * 1.9) * 1.2);
+                float p2 = sin(roadCoord.y * 2.1 - cos(roadCoord.x * 1.7) * 1.2);
+                float p3 = sin((roadCoord.x + roadCoord.y) * 4.2);
+                float puddleField = (p1 + p2) * 0.35 + p3 * 0.15;
+                float puddle = smoothstep(-0.08, 0.36, puddleField);
 
-                float fz = clamp(camFwd.z, -0.98, 0.98);
-                float horizonY = 0.5 + (fz / sqrt(1.0 - fz * fz)) / (2.0 * tanHalfFov);
-                float grazing = 1.0 - saturate(-rayDir.z);
-                float fresnel = pow(grazing, 2.5);
+                float wetAmt = saturate(roadMask * u.wetIntensity);
 
-                float2 ripple = float2(sin(wxy.y * 3.1 + u.timeSec * 1.4) * 0.0035,
-                                       cos(wxy.x * 2.7 - u.timeSec * 1.1) * 0.0025);
-                float2 rUV = float2(uv.x + ripple.x, 2.0 * horizonY - uv.y + ripple.y);
-                float edgeFade = smoothstep(0.12, 0.22, rUV.y) * (1.0 - smoothstep(0.90, 0.98, rUV.y))
-                               * smoothstep(0.0, 0.05, rUV.x) * (1.0 - smoothstep(0.95, 1.0, rUV.x));
-                float reflAmt = damp * (0.10 + 0.90 * puddle) * (0.20 + 0.80 * fresnel) * edgeFade;
+                // Aspal basah tampak lebih gelap dan pekat
+                col *= half(1.0 - wetAmt * (0.18 + 0.16 * puddle));
 
-                if (reflAmt > 0.01) {
+                // Kilap Fresnel di sudut pandang mendatar & pantulan cermin tegak ke atas layar
+                float grazing = 1.0 - perspY;
+                float fresnel = pow(clamp(grazing, 0.0, 1.0), 2.0);
+
+                float2 ripple = float2(
+                    sin(roadCoord.y * 14.0 + u.timeSec * 1.8) * 0.0030 * perspY,
+                    cos(roadCoord.x * 12.0 - u.timeSec * 1.4) * 0.0022 * perspY
+                );
+                float mirrorY = 2.0 * horizonY - uv.y;
+                float2 rUV = float2(uv.x + ripple.x, mirrorY + ripple.y);
+
+                float edgeFade = smoothstep(0.04, 0.14, rUV.y) * (1.0 - smoothstep(horizonY - 0.02, horizonY + 0.03, rUV.y))
+                               * smoothstep(0.01, 0.06, rUV.x) * (1.0 - smoothstep(0.94, 0.99, rUV.x));
+
+                float reflStrength = wetAmt * (0.16 + 0.84 * puddle) * (0.28 + 0.72 * fresnel) * edgeFade;
+
+                if (reflStrength > 0.01) {
                     float2 rC = clamp(rUV, float2(0.02), float2(0.98));
                     bool srcHUD = useAO ? (aoTex.sample(s, rC).b > 0.35h)
                                         : detectHUDCenter(colorTex, s, rC, texel, getLuma(colorTex.sample(s, rC).rgb));
                     if (!srcHUD) {
-                        float bl = (3.0 + 9.0 * (1.0 - fresnel)) * scale;
+                        float bl = (2.5 + 7.5 * (1.0 - fresnel)) * scale;
                         half3 refl = 0.36h * colorTex.sample(s, rC).rgb
                                    + 0.16h * (colorTex.sample(s, clamp(rC + float2( bl,  bl * 0.6) * texel, float2(0.02), float2(0.98))).rgb
                                             + colorTex.sample(s, clamp(rC + float2(-bl,  bl * 0.6) * texel, float2(0.02), float2(0.98))).rgb
                                             + colorTex.sample(s, clamp(rC + float2( bl, -bl * 0.6) * texel, float2(0.02), float2(0.98))).rgb
                                             + colorTex.sample(s, clamp(rC + float2(-bl, -bl * 0.6) * texel, float2(0.02), float2(0.98))).rgb);
-                        col = mix(col, refl * 1.08h, half(saturate(reflAmt)));
+                        half reflLuma = getLuma(refl);
+                        half specBoost = smoothstep(0.35h, 0.90h, reflLuma) * 0.35h;
+                        col = mix(col, refl * (1.05h + specBoost), half(saturate(reflStrength)));
                     }
                 }
             }
@@ -796,7 +803,6 @@ extern "C" {
         g_velY = vy;
         g_speedFactor = speed;
     }
-    // pz = tinggi kamera di atas tanah (bukan Z absolut), lihat catatan di bagian state.
     __attribute__((visibility("default"))) void SetCamera3DState(float px, float py, float pz,
                                                                  float fx, float fy, float fz,
                                                                  float ux, float uy, float uz) {
