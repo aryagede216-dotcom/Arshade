@@ -1,384 +1,352 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <OpenGLES/EAGL.h>
-#import <OpenGLES/EAGLDrawable.h>
 #import <OpenGLES/ES3/gl.h>
-#import <OpenGLES/ES3/glext.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <stdio.h>
 
-// Default OFF saat masuk aplikasi & login (diaktifkan lewat /ssao)
-static float g_ssaoIntensity = 1.65f;
-static float g_ssaoRadius = 1.15f;
-static bool g_ssaoEnabled = false;
+// Parameter Efek (Default OFF saat login, diaktifkan via /ssao)
+static bool g_shaderEnabled = false;
+static float g_aoIntensity = 1.65f;
+static float g_aoRadius = 1.15f;
+static float g_bloomIntensity = 0.65f;
+static float g_gradingIntensity = 0.85f;
 
 // Diagnostik
-static volatile int g_presentFrames = 0;
+static volatile int g_metalFrames = 0;
+static volatile int g_eaglFrames = 0;
 static volatile int g_drawnFrames = 0;
-static volatile int g_depthActive = 0;
-static GLenum g_lastGLError = 0;
 static int g_lastW = 0;
 static int g_lastH = 0;
+static char g_statusStr[64] = "Siap";
 static char g_debugBuffer[512] = "";
 
-static GLuint ssaoProgram = 0;
-static GLuint quadVBO = 0;
-static GLuint screenTex = 0;
-static GLuint depthTex = 0;
-static GLuint depthResolveFBO = 0;
-static GLuint customFBO = 0;
-static int texWidth = 0;
-static int texHeight = 0;
+// --- METAL PIPELINE STATE ---
+struct ShaderUniforms {
+    float aoIntensity;
+    float aoRadius;
+    float bloomIntensity;
+    float gradingIntensity;
+    float resX;
+    float resY;
+    float pad0;
+    float pad1;
+};
 
-static const char* vsSource =
-    "attribute vec2 a_pos;\n"
-    "attribute vec2 a_uv;\n"
-    "varying vec2 v_uv;\n"
-    "void main() {\n"
-    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
-    "    v_uv = a_uv;\n"
-    "}\n";
+static id<MTLDevice> g_mtlDevice = nil;
+static id<MTLRenderPipelineState> g_mtlPipeline = nil;
+static MTLPixelFormat g_mtlFormat = MTLPixelFormatInvalid;
+static id<MTLTexture> g_mtlCopyTex = nil;
+static NSUInteger g_mtlW = 0;
+static NSUInteger g_mtlH = 0;
 
-static const char* fsSource =
-    "precision highp float;\n"
-    "varying vec2 v_uv;\n"
-    "uniform sampler2D u_colorTex;\n"
-    "uniform sampler2D u_depthTex;\n"
-    "uniform int u_hasDepth;\n"
-    "uniform float u_intensity;\n"
-    "uniform float u_radius;\n"
-    "uniform vec2 u_res;\n"
-    "float getLuma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
-    "float getLinearDepth(vec2 uv) {\n"
-    "    float z = texture2D(u_depthTex, uv).r;\n"
-    "    float n = 0.25;\n"
-    "    float f = 350.0;\n"
-    "    return (2.0 * n * f) / (f + n - (z * 2.0 - 1.0) * (f - n));\n"
-    "}\n"
-    "void main() {\n"
-    "    vec4 baseColor = texture2D(u_colorTex, v_uv);\n"
-    "    vec2 texel = 1.0 / u_res;\n"
-    "    vec2 poisson[16];\n"
-    "    poisson[0]  = vec2(-0.326, -0.406); poisson[1]  = vec2(-0.840, -0.074);\n"
-    "    poisson[2]  = vec2(-0.696,  0.457); poisson[3]  = vec2(-0.203,  0.621);\n"
-    "    poisson[4]  = vec2( 0.962, -0.195); poisson[5]  = vec2( 0.473, -0.480);\n"
-    "    poisson[6]  = vec2( 0.519,  0.767); poisson[7]  = vec2( 0.185, -0.893);\n"
-    "    poisson[8]  = vec2( 0.507,  0.064); poisson[9]  = vec2( 0.896,  0.412);\n"
-    "    poisson[10] = vec2(-0.322, -0.933); poisson[11] = vec2(-0.792, -0.598);\n"
-    "    poisson[12] = vec2(-0.140,  0.170); poisson[13] = vec2( 0.200, -0.130);\n"
-    "    poisson[14] = vec2(-0.220, -0.180); poisson[15] = vec2( 0.160,  0.210);\n"
-    "    if (u_hasDepth == 1) {\n"
-    "        float rawZ = texture2D(u_depthTex, v_uv).r;\n"
-    "        if (rawZ >= 0.9992) { gl_FragColor = baseColor; return; }\n"
-    "        float centerZ = getLinearDepth(v_uv);\n"
-    "        float zL = getLinearDepth(v_uv - vec2(texel.x, 0.0));\n"
-    "        float zR = getLinearDepth(v_uv + vec2(texel.x, 0.0));\n"
-    "        float zD = getLinearDepth(v_uv - vec2(0.0, texel.y));\n"
-    "        float zU = getLinearDepth(v_uv + vec2(0.0, texel.y));\n"
-    "        vec3 normal = normalize(vec3((zL - zR), (zD - zU), texel.x * centerZ * 2.5));\n"
-    "        float screenRadius = clamp((u_radius * 30.0) / max(centerZ * 0.14, 1.0), 3.0, 44.0);\n"
-    "        float worldRange = max(0.35, u_radius * 1.45);\n"
-    "        float ao = 0.0;\n"
-    "        for (int i = 0; i < 16; i++) {\n"
-    "            float ringScale = (i >= 12) ? 0.32 : 1.0;\n"
-    "            vec2 sampleUV = clamp(v_uv + poisson[i] * texel * screenRadius * ringScale, vec2(0.002), vec2(0.998));\n"
-    "            float sampleZ = getLinearDepth(sampleUV);\n"
-    "            float depthDiff = centerZ - sampleZ;\n"
-    "            if (depthDiff > 0.015 && depthDiff < worldRange) {\n"
-    "                vec3 dir = normalize(vec3(poisson[i] * ringScale, depthDiff * 1.5));\n"
-    "                float facing = max(0.0, dot(normal, dir));\n"
-    "                float rangeCheck = 1.0 - smoothstep(worldRange * 0.45, worldRange, depthDiff);\n"
-    "                ao += (0.45 + 0.55 * facing) * rangeCheck;\n"
-    "            }\n"
-    "        }\n"
-    "        ao = (ao / 16.0) * u_intensity * 1.95;\n"
-    "        float distFade = 1.0 - smoothstep(65.0, 160.0, centerZ);\n"
-    "        float occlusion = clamp(ao * distFade, 0.0, 0.85);\n"
-    "        gl_FragColor = vec4(baseColor.rgb * (1.0 - occlusion), baseColor.a);\n"
-    "    } else {\n"
-    "        float centerLuma = getLuma(baseColor.rgb);\n"
-    "        float nL = getLuma(texture2D(u_colorTex, v_uv + vec2(-texel.x, 0.0)).rgb);\n"
-    "        float nR = getLuma(texture2D(u_colorTex, v_uv + vec2( texel.x, 0.0)).rgb);\n"
-    "        float nD = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, -texel.y)).rgb);\n"
-    "        float nU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0,  texel.y)).rgb);\n"
-    "        float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)), max(abs(nD - centerLuma), abs(nU - centerLuma)));\n"
-    "        if (sharpEdge > 0.55 || (centerLuma > 0.65 && v_uv.y > 0.56)) {\n"
-    "            gl_FragColor = baseColor;\n"
-    "            return;\n"
-    "        }\n"
-    "        float microAO = 0.0;\n"
-    "        float macroAO = 0.0;\n"
-    "        float baseRadius = max(6.0, u_radius * 32.0);\n"
-    "        float normFactor = 1.0 / max(centerLuma + 0.14, 0.20);\n"
-    "        for (int i = 0; i < 16; i++) {\n"
-    "            float scale = (i >= 12) ? (baseRadius * 0.28) : baseRadius;\n"
-    "            vec2 sampleUV = clamp(v_uv + poisson[i] * texel * scale, vec2(0.002), vec2(0.998));\n"
-    "            float sampleLuma = getLuma(texture2D(u_colorTex, sampleUV).rgb);\n"
-    "            float diff = (sampleLuma - centerLuma) * normFactor;\n"
-    "            if (diff > 0.015) {\n"
-    "                float w = clamp(diff * 1.6, 0.0, 1.0) * (1.0 - smoothstep(0.60, 1.40, diff));\n"
-    "                if (i >= 12) microAO += w;\n"
-    "                else macroAO += w;\n"
-    "            }\n"
-    "        }\n"
-    "        float totalAO = ((microAO / 4.0) * 0.45 + (macroAO / 12.0) * 0.85) * u_intensity * 1.35;\n"
-    "        float horizonFade = 1.0 - smoothstep(0.45, 0.88, v_uv.y);\n"
-    "        float occlusion = clamp(totalAO * mix(0.45, 1.0, horizonFade), 0.0, 0.82);\n"
-    "        vec3 shaded = baseColor.rgb * (1.0 - occlusion);\n"
-    "        gl_FragColor = vec4(shaded, baseColor.a);\n"
-    "    }\n"
-    "}\n";
+static NSString* const kMetalShaderSource =
+    @"#include <metal_stdlib>\n"
+    @"using namespace metal;\n"
+    @"struct Uniforms {\n"
+    @"    float aoIntensity;\n"
+    @"    float aoRadius;\n"
+    @"    float bloomIntensity;\n"
+    @"    float gradingIntensity;\n"
+    @"    float resX;\n"
+    @"    float resY;\n"
+    @"    float pad0;\n"
+    @"    float pad1;\n"
+    @"};\n"
+    @"struct VertexOut {\n"
+    @"    float4 position [[position]];\n"
+    @"    float2 uv;\n"
+    @"};\n"
+    @"vertex VertexOut vs_main(uint vid [[vertex_id]]) {\n"
+    @"    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+    @"    float2 uv[3]  = { float2(0.0, 1.0),  float2(2.0, 1.0),  float2(0.0, -1.0) };\n"
+    @"    VertexOut out;\n"
+    @"    out.position = float4(pos[vid], 0.0, 1.0);\n"
+    @"    out.uv = uv[vid];\n"
+    @"    return out;\n"
+    @"}\n"
+    @"inline float getLuma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
+    @"fragment float4 fs_main(VertexOut in [[stage_in]],\n"
+    @"                        texture2d<float> colorTex [[texture(0)]],\n"
+    @"                        constant Uniforms& u [[buffer(0)]]) {\n"
+    @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+    @"    float2 uv = in.uv;\n"
+    @"    float4 base = colorTex.sample(s, uv);\n"
+    @"    float3 col = base.rgb;\n"
+    @"    float centerLuma = getLuma(col);\n"
+    @"    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));\n"
+    @"    // Deteksi tepi tajam teks HUD/Chat/Radar agar tidak ikut gelap\n"
+    @"    float nL = getLuma(colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb);\n"
+    @"    float nR = getLuma(colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb);\n"
+    @"    float nD = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);\n"
+    @"    float nU = getLuma(colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb);\n"
+    @"    float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)), max(abs(nD - centerLuma), abs(nU - centerLuma)));\n"
+    @"    bool isHUD = (sharpEdge > 0.52);\n"
+    @"    bool isSky = (centerLuma > 0.64 && uv.y < 0.44);\n"
+    @"    // 1. AMBIENT SHADOW (16-Sample Multi-Scale SSAO & Contact AO)\n"
+    @"    if (!isHUD && !isSky && u.aoIntensity > 0.01) {\n"
+    @"        float2 poisson[16] = {\n"
+    @"            float2(-0.326, -0.406), float2(-0.840, -0.074),\n"
+    @"            float2(-0.696,  0.457), float2(-0.203,  0.621),\n"
+    @"            float2( 0.962, -0.195), float2( 0.473, -0.480),\n"
+    @"            float2( 0.519,  0.767), float2( 0.185, -0.893),\n"
+    @"            float2( 0.507,  0.064), float2( 0.896,  0.412),\n"
+    @"            float2(-0.322, -0.933), float2(-0.792, -0.598),\n"
+    @"            float2(-0.140,  0.170), float2( 0.200, -0.130),\n"
+    @"            float2(-0.220, -0.180), float2( 0.160,  0.210)\n"
+    @"        };\n"
+    @"        float microAO = 0.0;\n"
+    @"        float macroAO = 0.0;\n"
+    @"        float baseRadius = max(6.0, u.aoRadius * 30.0);\n"
+    @"        float normFactor = 1.0 / max(centerLuma + 0.14, 0.20);\n"
+    @"        for (int i = 0; i < 16; i++) {\n"
+    @"            float scale = (i >= 12) ? (baseRadius * 0.28) : baseRadius;\n"
+    @"            float2 sampleUV = clamp(uv + poisson[i] * texel * scale, float2(0.002), float2(0.998));\n"
+    @"            float sampleLuma = getLuma(colorTex.sample(s, sampleUV).rgb);\n"
+    @"            float diff = (sampleLuma - centerLuma) * normFactor;\n"
+    @"            if (diff > 0.015) {\n"
+    @"                float w = clamp(diff * 1.65, 0.0, 1.0) * (1.0 - smoothstep(0.60, 1.40, diff));\n"
+    @"                if (i >= 12) microAO += w;\n"
+    @"                else macroAO += w;\n"
+    @"            }\n"
+    @"        }\n"
+    @"        float totalAO = ((microAO / 4.0) * 0.45 + (macroAO / 12.0) * 0.85) * u.aoIntensity * 1.35;\n"
+    @"        float horizonFade = smoothstep(0.12, 0.55, uv.y);\n"
+    @"        float occlusion = clamp(totalAO * mix(0.45, 1.0, horizonFade), 0.0, 0.82);\n"
+    @"        col *= (1.0 - occlusion);\n"
+    @"        col = mix(col, col * float3(0.92, 0.96, 1.04), occlusion * 0.45);\n"
+    @"    }\n"
+    @"    // 2. BLOOM (Soft Highlight Glow)\n"
+    @"    if (!isHUD && u.bloomIntensity > 0.01) {\n"
+    @"        float2 dirs[8] = {\n"
+    @"            float2(-1.0, 0.0), float2(1.0, 0.0), float2(0.0, -1.0), float2(0.0, 1.0),\n"
+    @"            float2(-0.707, -0.707), float2(0.707, -0.707), float2(-0.707, 0.707), float2(0.707, 0.707)\n"
+    @"        };\n"
+    @"        float3 bloomSum = float3(0.0);\n"
+    @"        for (int i = 0; i < 8; i++) {\n"
+    @"            float3 s1 = colorTex.sample(s, clamp(uv + dirs[i] * texel * 6.0, float2(0.002), float2(0.998))).rgb;\n"
+    @"            float3 s2 = colorTex.sample(s, clamp(uv + dirs[i] * texel * 16.0, float2(0.002), float2(0.998))).rgb;\n"
+    @"            float b1 = smoothstep(0.55, 0.95, getLuma(s1));\n"
+    @"            float b2 = smoothstep(0.55, 0.95, getLuma(s2));\n"
+    @"            bloomSum += s1 * b1 * 0.6 + s2 * b2 * 0.4;\n"
+    @"        }\n"
+    @"        bloomSum /= 8.0;\n"
+    @"        col += bloomSum * u.bloomIntensity * 0.55;\n"
+    @"    }\n"
+    @"    // 3. COLOR GRADING (Filmic Contrast, Vibrance & Warm/Cool Tone)\n"
+    @"    if (!isHUD && u.gradingIntensity > 0.01) {\n"
+    @"        float g = clamp(u.gradingIntensity, 0.0, 2.0);\n"
+    @"        // S-Curve kontras lembut\n"
+    @"        float3 contrasted = clamp((col - 0.5) * (1.0 + 0.16 * g) + 0.5, 0.0, 1.0);\n"
+    @"        // Vibrance cerdas (meningkatkan warna redup tanpa merusak warna kulit)\n"
+    @"        float maxC = max(contrasted.r, max(contrasted.g, contrasted.b));\n"
+    @"        float minC = min(contrasted.r, min(contrasted.g, contrasted.b));\n"
+    @"        float sat = maxC - minC;\n"
+    @"        float luma = getLuma(contrasted);\n"
+    @"        float vib = (1.0 - sat) * 0.38 * g;\n"
+    @"        float3 graded = mix(float3(luma), contrasted, 1.0 + vib);\n"
+    @"        // Split toning: bayangan sejuk, cahaya hangat keemasan\n"
+    @"        float3 shadows = float3(0.96, 0.99, 1.04);\n"
+    @"        float3 highlights = float3(1.04, 1.01, 0.95);\n"
+    @"        graded *= mix(shadows, highlights, smoothstep(0.2, 0.8, luma));\n"
+    @"        col = mix(col, clamp(graded, 0.0, 1.0), min(g, 1.0));\n"
+    @"    }\n"
+    @"    return float4(clamp(col, 0.0, 1.0), base.a);\n"
+    @"}\n";
 
-static GLuint CompileShader(GLenum type, const char* src) {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, NULL);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) { glDeleteShader(s); return 0; }
-    return s;
-}
+static bool SetupMetalPipeline(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
+    if (!device || format == MTLPixelFormatInvalid || w == 0 || h == 0) return false;
 
-static bool SetupGraphics(int w, int h) {
-    if (ssaoProgram == 0) {
-        GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSource);
-        GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSource);
+    if (!g_mtlPipeline || g_mtlFormat != format) {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:kMetalShaderSource options:nil error:&err];
+        if (!lib) {
+            snprintf(g_statusStr, sizeof(g_statusStr), "MSL Err");
+            return false;
+        }
+        id<MTLFunction> vs = [lib newFunctionWithName:@"vs_main"];
+        id<MTLFunction> fs = [lib newFunctionWithName:@"fs_main"];
         if (!vs || !fs) return false;
 
-        ssaoProgram = glCreateProgram();
-        glAttachShader(ssaoProgram, vs);
-        glAttachShader(ssaoProgram, fs);
-        glLinkProgram(ssaoProgram);
+        MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs;
+        desc.fragmentFunction = fs;
+        desc.colorAttachments[0].pixelFormat = format;
 
-        GLint linked = 0;
-        glGetProgramiv(ssaoProgram, GL_LINK_STATUS, &linked);
-        if (!linked) { glDeleteProgram(ssaoProgram); ssaoProgram = 0; return false; }
-
-        GLfloat quadVertices[] = {
-            -1.0f,  1.0f, 0.0f, 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f,
-            -1.0f,  1.0f, 0.0f, 1.0f,  1.0f, -1.0f, 1.0f, 0.0f, 1.0f,  1.0f, 1.0f, 1.0f
-        };
-        glGenBuffers(1, &quadVBO);
-        glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
+        g_mtlPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (!g_mtlPipeline) {
+            snprintf(g_statusStr, sizeof(g_statusStr), "PSO Err");
+            return false;
+        }
+        g_mtlFormat = format;
     }
 
-    if (depthResolveFBO == 0) glGenFramebuffers(1, &depthResolveFBO);
-    if (customFBO == 0) glGenFramebuffers(1, &customFBO);
-
-    if (texWidth != w || texHeight != h) {
-        texWidth = w;
-        texHeight = h;
-
-        if (screenTex) glDeleteTextures(1, &screenTex);
-        glGenTextures(1, &screenTex);
-        glBindTexture(GL_TEXTURE_2D, screenTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-        if (depthTex) glDeleteTextures(1, &depthTex);
-        glGenTextures(1, &depthTex);
-        glBindTexture(GL_TEXTURE_2D, depthTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindFramebuffer(GL_FRAMEBUFFER, depthResolveFBO);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTex, 0);
+    if (!g_mtlCopyTex || g_mtlW != w || g_mtlH != h || g_mtlCopyTex.pixelFormat != format) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        g_mtlCopyTex = [device newTextureWithDescriptor:td];
+        g_mtlW = w;
+        g_mtlH = h;
     }
-    return true;
+    return (g_mtlPipeline != nil && g_mtlCopyTex != nil);
 }
 
-static void ExecuteSSAOPass(void) {
-    if (!g_ssaoEnabled) return;
+static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
+    g_metalFrames++;
+    if (!g_shaderEnabled || !cmdBuf || !drawable) return;
+    if (![(id)drawable respondsToSelector:@selector(texture)]) return;
 
-    GLint currentRB = 0;
-    glGetIntegerv(GL_RENDERBUFFER_BINDING, &currentRB);
-    if (currentRB == 0) return;
+    id<MTLTexture> targetTex = [(id<CAMetalDrawable>)drawable texture];
+    if (!targetTex) return;
 
-    GLint w = 0, h = 0;
-    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
-    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
-    if (w <= 0 || h <= 0) return;
+    NSUInteger w = targetTex.width;
+    NSUInteger h = targetTex.height;
+    g_lastW = (int)w;
+    g_lastH = (int)h;
 
-    g_lastW = w;
-    g_lastH = h;
+    if (!SetupMetalPipeline(cmdBuf.device, targetTex.pixelFormat, w, h)) return;
 
-    while (glGetError() != GL_NO_ERROR) {}
+    // 1. Salin frame layar dari targetTex ke g_mtlCopyTex
+    id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+    if (!blit) return;
+    [blit copyFromTexture:targetTex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:g_mtlCopyTex
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
 
-    GLint prevDrawFBO = 0, prevReadFBO = 0;
-    GLint prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevArrayBuf = 0, prevVAO = 0;
-    GLint prevViewport[4];
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFBO);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFBO);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
-    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    // 2. Render Ambient Shadow + Bloom + Color Grading kembali ke targetTex
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = targetTex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-    GLboolean wasScissor = glIsEnabled(GL_SCISSOR_TEST);
-    GLboolean wasDepth   = glIsEnabled(GL_DEPTH_TEST);
-    GLboolean wasBlend   = glIsEnabled(GL_BLEND);
-    GLboolean wasCull    = glIsEnabled(GL_CULL_FACE);
+    id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) return;
 
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
-    glBindVertexArray(0);
-    glViewport(0, 0, w, h);
+    ShaderUniforms u;
+    u.aoIntensity = g_aoIntensity;
+    u.aoRadius = g_aoRadius;
+    u.bloomIntensity = g_bloomIntensity;
+    u.gradingIntensity = g_gradingIntensity;
+    u.resX = (float)w;
+    u.resY = (float)h;
+    u.pad0 = 0.0f;
+    u.pad1 = 0.0f;
 
-    if (SetupGraphics(w, h)) {
-        // Cek apakah FBO game sebelumnya memiliki Depth Buffer 3D
-        int hasDepth = 0;
-        if (prevDrawFBO != 0) {
-            GLint depthType = 0;
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, prevDrawFBO);
-            glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                                                  GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &depthType);
-            if (depthType != GL_NONE) {
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depthResolveFBO);
-                glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-                if (glGetError() == GL_NO_ERROR) hasDepth = 1;
-            }
-        }
-        g_depthActive = hasDepth;
+    [enc setRenderPipelineState:g_mtlPipeline];
+    [enc setFragmentTexture:g_mtlCopyTex atIndex:0];
+    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
 
-        // Ikat customFBO ke Renderbuffer layar yang siap tampil
-        glBindFramebuffer(GL_FRAMEBUFFER, customFBO);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, currentRB);
-
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, customFBO);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, screenTex);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
-
-            glUseProgram(ssaoProgram);
-            glUniform1f(glGetUniformLocation(ssaoProgram, "u_intensity"), g_ssaoIntensity);
-            glUniform1f(glGetUniformLocation(ssaoProgram, "u_radius"), g_ssaoRadius);
-            glUniform2f(glGetUniformLocation(ssaoProgram, "u_res"), (float)w, (float)h);
-            glUniform1i(glGetUniformLocation(ssaoProgram, "u_hasDepth"), hasDepth);
-
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, screenTex);
-            glUniform1i(glGetUniformLocation(ssaoProgram, "u_colorTex"), 0);
-
-            if (hasDepth) {
-                glActiveTexture(GL_TEXTURE1);
-                glBindTexture(GL_TEXTURE_2D, depthTex);
-                glUniform1i(glGetUniformLocation(ssaoProgram, "u_depthTex"), 1);
-            }
-
-            glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-            GLint posLoc = glGetAttribLocation(ssaoProgram, "a_pos");
-            GLint uvLoc  = glGetAttribLocation(ssaoProgram, "a_uv");
-            glEnableVertexAttribArray(posLoc);
-            glEnableVertexAttribArray(uvLoc);
-            glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)0);
-            glVertexAttribPointer(uvLoc,  2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)(2 * sizeof(GLfloat)));
-
-            glDrawArrays(GL_TRIANGLES, 0, 6);
-            g_drawnFrames++;
-
-            glDisableVertexAttribArray(posLoc);
-            glDisableVertexAttribArray(uvLoc);
-        }
-    }
-
-    GLenum err = glGetError();
-    if (err != GL_NO_ERROR) g_lastGLError = err;
-
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFBO);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFBO);
-    glBindVertexArray(prevVAO);
-    glUseProgram(prevProgram);
-    glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuf);
-    glActiveTexture(prevActiveTex);
-    glBindTexture(GL_TEXTURE_2D, prevTex);
-    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
-
-    if (wasScissor) glEnable(GL_SCISSOR_TEST);
-    if (wasDepth)   glEnable(GL_DEPTH_TEST);
-    if (wasBlend)   glEnable(GL_BLEND);
-    if (wasCull)    glEnable(GL_CULL_FACE);
+    g_drawnFrames++;
+    snprintf(g_statusStr, sizeof(g_statusStr), "Metal OK");
 }
 
+// --- EXPORT UNTUK LUA FFI ---
 extern "C" {
-    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled) { g_ssaoEnabled = enabled; }
-    __attribute__((visibility("default"))) void SetSSAOIntensity(float val) { g_ssaoIntensity = val; }
-    __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_ssaoRadius = val; }
+    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled) { g_shaderEnabled = enabled; }
+    __attribute__((visibility("default"))) void SetSSAOIntensity(float val) { g_aoIntensity = val; }
+    __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_aoRadius = val; }
+    __attribute__((visibility("default"))) void SetBloomIntensity(float val) { g_bloomIntensity = val; }
+    __attribute__((visibility("default"))) void SetGradingIntensity(float val) { g_gradingIntensity = val; }
     __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer),
-                 "Present:%d | Draw:%d | ZDepth:%d | %dx%d | Err:0x%X",
-                 g_presentFrames, g_drawnFrames, g_depthActive,
-                 g_lastW, g_lastH, g_lastGLError);
+                 "Metal:%d | EAGL:%d | Draw:%d | %dx%d | %s",
+                 g_metalFrames, g_eaglFrames, g_drawnFrames,
+                 g_lastW, g_lastH, g_statusStr);
         return g_debugBuffer;
     }
 }
 
-@interface EAGLContext (SSAO_Hook)
-- (void)ssao_onPresentFrame;
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target;
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target atTime:(CFTimeInterval)presentationTime;
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target afterMinimumDuration:(CFTimeInterval)duration;
-@end
+// --- HOOK METAL COMMAND BUFFER ---
+static IMP orig_presentDrawable = NULL;
+static IMP orig_presentDrawableAtTime = NULL;
+static IMP orig_presentDrawableAfterMin = NULL;
 
-@implementation EAGLContext (SSAO_Hook)
-
-+ (void)load {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        Class cls = [self class];
-        SEL orig1 = @selector(presentRenderbuffer:);
-        SEL swiz1 = @selector(ssao_presentRenderbuffer:);
-        Method m1 = class_getInstanceMethod(cls, orig1);
-        Method s1 = class_getInstanceMethod(cls, swiz1);
-        if (m1 && s1) method_exchangeImplementations(m1, s1);
-
-        SEL orig2 = @selector(presentRenderbuffer:atTime:);
-        SEL swiz2 = @selector(ssao_presentRenderbuffer:atTime:);
-        Method m2 = class_getInstanceMethod(cls, orig2);
-        Method s2 = class_getInstanceMethod(cls, swiz2);
-        if (m2 && s2) method_exchangeImplementations(m2, s2);
-
-        SEL orig3 = @selector(presentRenderbuffer:afterMinimumDuration:);
-        SEL swiz3 = @selector(ssao_presentRenderbuffer:afterMinimumDuration:);
-        Method m3 = class_getInstanceMethod(cls, orig3);
-        Method s3 = class_getInstanceMethod(cls, swiz3);
-        if (m3 && s3) method_exchangeImplementations(m3, s3);
-    });
-}
-
-- (void)ssao_onPresentFrame {
-    g_presentFrames++;
-    if (g_ssaoEnabled) {
-        EAGLContext *prevCtx = [EAGLContext currentContext];
-        if (prevCtx != self) [EAGLContext setCurrentContext:self];
-        ExecuteSSAOPass();
-        if (prevCtx != self) [EAGLContext setCurrentContext:prevCtx];
+static void hooked_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+    ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
+    if (orig_presentDrawable) {
+        ((void (*)(id, SEL, id<MTLDrawable>))orig_presentDrawable)(self, _cmd, drawable);
     }
 }
 
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target {
-    [self ssao_onPresentFrame];
-    return [self ssao_presentRenderbuffer:target];
+static void hooked_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval time) {
+    ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
+    if (orig_presentDrawableAtTime) {
+        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAtTime)(self, _cmd, drawable, time);
+    }
 }
 
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target atTime:(CFTimeInterval)presentationTime {
-    [self ssao_onPresentFrame];
-    return [self ssao_presentRenderbuffer:target atTime:presentationTime];
+static void hooked_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
+    ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
+    if (orig_presentDrawableAfterMin) {
+        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAfterMin)(self, _cmd, drawable, dur);
+    }
 }
 
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target afterMinimumDuration:(CFTimeInterval)duration {
-    [self ssao_onPresentFrame];
-    return [self ssao_presentRenderbuffer:target afterMinimumDuration:duration];
+// --- HOOK EAGL (MONITORING CADANGAN) ---
+static IMP orig_eaglPresent = NULL;
+static BOOL hooked_eaglPresent(id self, SEL _cmd, NSUInteger target) {
+    g_eaglFrames++;
+    if (orig_eaglPresent) {
+        return ((BOOL (*)(id, SEL, NSUInteger))orig_eaglPresent)(self, _cmd, target);
+    }
+    return NO;
 }
 
-@end
+__attribute__((constructor))
+static void InitGraphicsHooks() {
+    dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
+    dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+
+    typedef id<MTLDevice> (*PFN_MTLCreateSystemDefaultDevice)(void);
+    PFN_MTLCreateSystemDefaultDevice fnDev = (PFN_MTLCreateSystemDefaultDevice)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    if (fnDev) {
+        g_mtlDevice = fnDev();
+        if (g_mtlDevice) {
+            id<MTLCommandQueue> q = [g_mtlDevice newCommandQueue];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            Class cbCls = [cb class];
+            if (cbCls) {
+                Method m1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
+                if (m1) {
+                    orig_presentDrawable = method_getImplementation(m1);
+                    method_setImplementation(m1, (IMP)hooked_presentDrawable);
+                }
+                Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
+                if (m2) {
+                    orig_presentDrawableAtTime = method_getImplementation(m2);
+                    method_setImplementation(m2, (IMP)hooked_presentDrawableAtTime);
+                }
+                Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
+                if (m3) {
+                    orig_presentDrawableAfterMin = method_getImplementation(m3);
+                    method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMin);
+                }
+            }
+        }
+    }
+
+    Class eaglCls = objc_getClass("EAGLContext");
+    if (eaglCls) {
+        Method m = class_getInstanceMethod(eaglCls, @selector(presentRenderbuffer:));
+        if (m) {
+            orig_eaglPresent = method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_eaglPresent);
+        }
+    }
+}
