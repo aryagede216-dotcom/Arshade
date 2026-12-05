@@ -1,17 +1,18 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <OpenGLES/ES2/gl.h>
-#import <OpenGLES/ES2/glext.h>
+#import <OpenGLES/ES3/gl.h>
+#import <OpenGLES/ES3/glext.h>
 
 // Variabel Global untuk kontrol dari Lua
-static float g_ssaoIntensity = 1.2f;
-static float g_ssaoRadius = 0.5f;
+static float g_ssaoIntensity = 1.5f;
+static float g_ssaoRadius = 1.0f;
 static bool g_ssaoEnabled = true;
 
 static GLuint ssaoProgram = 0;
 static GLuint quadVBO = 0;
 static GLuint screenTex = 0;
+static GLuint ssaoFBO = 0;
 static int screenWidth = 0;
 static int screenHeight = 0;
 
@@ -26,7 +27,7 @@ const char* vsSource = R"(
     }
 )";
 
-// --- FRAGMENT SHADER (Screen-Space Normal & Cavity SSAO) ---
+// --- FRAGMENT SHADER (16-Sample Poisson Multi-Scale SSAO & Contact Shadow) ---
 const char* fsSource = R"(
     precision highp float;
     varying vec2 v_uv;
@@ -44,59 +45,81 @@ const char* fsSource = R"(
         float centerLuma = getLuma(baseColor.rgb);
         vec2 texel = 1.0 / u_res;
 
-        // Perlindungan area langit agar tidak muncul bayangan kotor
-        bool isSky = (centerLuma > 0.62 && baseColor.b > baseColor.r * 1.05 && v_uv.y > 0.45);
-        if (isSky) {
+        // 1. Deteksi tepi tajam HUD/Teks UI (1 piksel) agar tulisan chat & radar tetap bersih
+        float nL = getLuma(texture2D(u_colorTex, v_uv + vec2(-texel.x, 0.0)).rgb);
+        float nR = getLuma(texture2D(u_colorTex, v_uv + vec2( texel.x, 0.0)).rgb);
+        float nD = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, -texel.y)).rgb);
+        float nU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0,  texel.y)).rgb);
+        float maxEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)),
+                            max(abs(nD - centerLuma), abs(nU - centerLuma)));
+        if (maxEdge > 0.55) {
             gl_FragColor = baseColor;
             return;
         }
 
-        // Rekonstruksi normal permukaan dari gradien luminansi sekitar
-        float lL = getLuma(texture2D(u_colorTex, v_uv - vec2(texel.x, 0.0)).rgb);
-        float lR = getLuma(texture2D(u_colorTex, v_uv + vec2(texel.x, 0.0)).rgb);
-        float lD = getLuma(texture2D(u_colorTex, v_uv - vec2(0.0, texel.y)).rgb);
-        float lU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, texel.y)).rgb);
-        vec3 normal = normalize(vec3((lL - lR) * 4.0, (lD - lU) * 4.0, 1.0));
+        // 2. Perlindungan area langit bagian atas
+        if (centerLuma > 0.65 && baseColor.b > baseColor.r * 1.08 && v_uv.y > 0.52) {
+            gl_FragColor = baseColor;
+            return;
+        }
 
-        // 12 titik sampling melingkar (inner + outer ring)
-        vec2 dirs[12];
-        dirs[0]  = vec2(-0.707, -0.707); dirs[1]  = vec2( 0.707, -0.707);
-        dirs[2]  = vec2(-0.707,  0.707); dirs[3]  = vec2( 0.707,  0.707);
-        dirs[4]  = vec2(-1.000,  0.000); dirs[5]  = vec2( 1.000,  0.000);
-        dirs[6]  = vec2( 0.000, -1.000); dirs[7]  = vec2( 0.000,  1.000);
-        dirs[8]  = vec2(-0.382, -0.923); dirs[9]  = vec2( 0.923, -0.382);
-        dirs[10] = vec2(-0.923,  0.382); dirs[11] = vec2( 0.382,  0.923);
+        // 3. 16 titik sampling Poisson Disk (mencegah pola garis/kotak)
+        vec2 poisson[16];
+        poisson[0]  = vec2(-0.326, -0.406);
+        poisson[1]  = vec2(-0.840, -0.074);
+        poisson[2]  = vec2(-0.696,  0.457);
+        poisson[3]  = vec2(-0.203,  0.621);
+        poisson[4]  = vec2( 0.962, -0.195);
+        poisson[5]  = vec2( 0.473, -0.480);
+        poisson[6]  = vec2( 0.519,  0.767);
+        poisson[7]  = vec2( 0.185, -0.893);
+        poisson[8]  = vec2( 0.507,  0.064);
+        poisson[9]  = vec2( 0.896,  0.412);
+        poisson[10] = vec2(-0.322, -0.933);
+        poisson[11] = vec2(-0.792, -0.598);
+        poisson[12] = vec2(-0.150,  0.180);
+        poisson[13] = vec2( 0.210, -0.140);
+        poisson[14] = vec2(-0.240, -0.190);
+        poisson[15] = vec2( 0.170,  0.230);
 
-        float ao = 0.0;
-        float maxRadius = max(2.0, u_radius * 18.0);
+        float microAO = 0.0;
+        float macroAO = 0.0;
+        float baseRadius = max(3.0, u_radius * 22.0);
 
-        for (int i = 0; i < 12; i++) {
-            float ringScale = (i < 4) ? 0.45 : 1.0;
-            vec2 offset = dirs[i] * texel * maxRadius * ringScale;
-            vec2 sampleUV = clamp(v_uv + offset, vec2(0.001), vec2(0.999));
-            
-            vec3 sampleColor = texture2D(u_colorTex, sampleUV).rgb;
-            float sampleLuma = getLuma(sampleColor);
-            
-            // Hitung cekungan/oklusi saat area sekitar lebih tinggi/terang dari titik tengah
+        for (int i = 0; i < 16; i++) {
+            // Skala dekat (celah baju, trotoar, rumput) & skala lebar (bawah mobil, sudut tembok)
+            float scale = (i >= 12) ? (baseRadius * 0.28) : baseRadius;
+            vec2 sampleUV = clamp(v_uv + poisson[i] * texel * scale, vec2(0.002), vec2(0.998));
+            float sampleLuma = getLuma(texture2D(u_colorTex, sampleUV).rgb);
+
+            // Jika area sekitar lebih terang dari titik ini, berarti titik ini berada di dalam cekungan/sudut
             float diff = sampleLuma - centerLuma;
-            if (diff > 0.008 && diff < 0.35) {
-                vec3 sampleDir = normalize(vec3(dirs[i] * ringScale, diff * 3.0));
-                float nDotS = max(0.0, dot(normal, sampleDir));
-                float falloff = 1.0 - smoothstep(0.15, 0.35, diff);
-                ao += nDotS * falloff;
+            if (diff > 0.005) {
+                float weight = clamp(diff * 3.2, 0.0, 1.0) * (1.0 - smoothstep(0.35, 0.70, diff));
+                if (i >= 12) {
+                    microAO += weight;
+                } else {
+                    macroAO += weight;
+                }
             }
         }
 
-        ao = (ao / 12.0) * u_intensity * 1.45;
-        // Kurangi sedikit pada jarak pandang jauh (bagian atas horizon)
-        float distFade = 1.0 - smoothstep(0.45, 0.85, v_uv.y);
-        ao *= mix(0.45, 1.0, distFade);
+        microAO = (microAO / 4.0);
+        macroAO = (macroAO / 12.0);
 
-        float shadowFactor = 1.0 - clamp(ao, 0.0, 0.82);
-        vec3 finalRGB = baseColor.rgb * shadowFactor;
+        // Gabungkan bayangan celah tajam + bayangan kontak lembut
+        float totalAO = (microAO * 0.45 + macroAO * 0.75) * u_intensity;
 
-        gl_FragColor = vec4(finalRGB, baseColor.a);
+        // Kurangi intensitas pada objek jauh di horizon atas
+        float horizonFade = 1.0 - smoothstep(0.45, 0.88, v_uv.y);
+        totalAO *= mix(0.35, 1.0, horizonFade);
+
+        // Terapkan bayangan ambient dengan sedikit kompensasi kontras agar warna tetap hidup
+        float occlusion = clamp(totalAO, 0.0, 0.78);
+        vec3 shaded = baseColor.rgb * (1.0 - occlusion);
+        shaded = mix(shaded, shaded * vec3(0.94, 0.96, 1.02), occlusion * 0.5);
+
+        gl_FragColor = vec4(shaded, baseColor.a);
     }
 )";
 
@@ -104,17 +127,33 @@ static GLuint CompileShader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        glDeleteShader(s);
+        return 0;
+    }
     return s;
 }
 
-static void SetupGraphics(int w, int h) {
+static bool SetupGraphics(int w, int h) {
     if (ssaoProgram == 0) {
         GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSource);
         GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSource);
+        if (!vs || !fs) return false;
+
         ssaoProgram = glCreateProgram();
         glAttachShader(ssaoProgram, vs);
         glAttachShader(ssaoProgram, fs);
         glLinkProgram(ssaoProgram);
+
+        GLint linked = 0;
+        glGetProgramiv(ssaoProgram, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            glDeleteProgram(ssaoProgram);
+            ssaoProgram = 0;
+            return false;
+        }
 
         GLfloat quadVertices[] = {
             -1.0f,  1.0f,  0.0f, 1.0f,
@@ -129,10 +168,14 @@ static void SetupGraphics(int w, int h) {
         glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
     }
 
+    if (ssaoFBO == 0) {
+        glGenFramebuffers(1, &ssaoFBO);
+    }
+
     if (screenWidth != w || screenHeight != h) {
         screenWidth = w;
         screenHeight = h;
-        
+
         if (screenTex) glDeleteTextures(1, &screenTex);
         glGenTextures(1, &screenTex);
         glBindTexture(GL_TEXTURE_2D, screenTex);
@@ -142,6 +185,7 @@ static void SetupGraphics(int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
+    return true;
 }
 
 // --- EXPORT UNTUK LUA FFI ---
@@ -160,7 +204,7 @@ extern "C" {
         Class cls = [self class];
         SEL origSel = @selector(presentRenderbuffer:);
         SEL swizSel = @selector(ssao_presentRenderbuffer:);
-        
+
         Method origMethod = class_getInstanceMethod(cls, origSel);
         Method swizMethod = class_getInstanceMethod(cls, swizSel);
         method_exchangeImplementations(origMethod, swizMethod);
@@ -169,25 +213,26 @@ extern "C" {
 
 - (BOOL)ssao_presentRenderbuffer:(NSUInteger)target {
     if (g_ssaoEnabled) {
-        GLint w = 0, h = 0;
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+        // Ambil Renderbuffer layar yang sedang terikat saat ini
+        GLint currentRB = 0;
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &currentRB);
 
-        if (w <= 0 || h <= 0) {
-            GLint vp[4];
-            glGetIntegerv(GL_VIEWPORT, vp);
-            w = vp[2];
-            h = vp[3];
+        GLint w = 0, h = 0;
+        if (currentRB != 0) {
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
         }
 
-        if (w > 0 && h > 0) {
-            // Simpan state OpenGL game & ImGui agar tidak bentrok
-            GLint prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevArrayBuf = 0;
+        if (currentRB != 0 && w > 0 && h > 0) {
+            // Simpan seluruh state OpenGL ES 3.0
+            GLint prevFBO = 0, prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevArrayBuf = 0, prevVAO = 0;
             GLint prevViewport[4];
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFBO);
             glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
             glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
             glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
             glGetIntegerv(GL_VIEWPORT, prevViewport);
 
             GLboolean wasScissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -199,35 +244,45 @@ extern "C" {
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);
             glDisable(GL_CULL_FACE);
+            glBindVertexArray(0);
             glViewport(0, 0, w, h);
 
-            SetupGraphics(w, h);
+            if (SetupGraphics(w, h)) {
+                // Ikat FBO khusus kita langsung ke Renderbuffer layar (currentRB)
+                glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, currentRB);
 
-            // Salin frame layar saat ini ke tekstur
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, screenTex);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                    // Salin gambar layar saat ini ke tekstur
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, screenTex);
+                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
 
-            glUseProgram(ssaoProgram);
-            glUniform1f(glGetUniformLocation(ssaoProgram, "u_intensity"), g_ssaoIntensity);
-            glUniform1f(glGetUniformLocation(ssaoProgram, "u_radius"), g_ssaoRadius);
-            glUniform2f(glGetUniformLocation(ssaoProgram, "u_res"), (float)w, (float)h);
-            glUniform1i(glGetUniformLocation(ssaoProgram, "u_colorTex"), 0);
+                    glUseProgram(ssaoProgram);
+                    glUniform1f(glGetUniformLocation(ssaoProgram, "u_intensity"), g_ssaoIntensity);
+                    glUniform1f(glGetUniformLocation(ssaoProgram, "u_radius"), g_ssaoRadius);
+                    glUniform2f(glGetUniformLocation(ssaoProgram, "u_res"), (float)w, (float)h);
+                    glUniform1i(glGetUniformLocation(ssaoProgram, "u_colorTex"), 0);
 
-            glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-            GLint posLoc = glGetAttribLocation(ssaoProgram, "a_pos");
-            GLint uvLoc  = glGetAttribLocation(ssaoProgram, "a_uv");
-            glEnableVertexAttribArray(posLoc);
-            glEnableVertexAttribArray(uvLoc);
-            glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)0);
-            glVertexAttribPointer(uvLoc,  2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)(2 * sizeof(GLfloat)));
+                    glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
+                    GLint posLoc = glGetAttribLocation(ssaoProgram, "a_pos");
+                    GLint uvLoc  = glGetAttribLocation(ssaoProgram, "a_uv");
+                    glEnableVertexAttribArray(posLoc);
+                    glEnableVertexAttribArray(uvLoc);
+                    glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)0);
+                    glVertexAttribPointer(uvLoc,  2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)(2 * sizeof(GLfloat)));
 
-            glDrawArrays(GL_TRIANGLES, 0, 6);
+                    // Gambar hasil SSAO langsung ke Renderbuffer layar
+                    glDrawArrays(GL_TRIANGLES, 0, 6);
 
-            glDisableVertexAttribArray(posLoc);
-            glDisableVertexAttribArray(uvLoc);
+                    glDisableVertexAttribArray(posLoc);
+                    glDisableVertexAttribArray(uvLoc);
+                }
+            }
 
-            // Kembalikan seluruh state OpenGL semula
+            // Kembalikan state OpenGL semula
+            glBindFramebuffer(GL_FRAMEBUFFER, prevFBO);
+            glBindVertexArray(prevVAO);
             glUseProgram(prevProgram);
             glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuf);
             glActiveTexture(prevActiveTex);
