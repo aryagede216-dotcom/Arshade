@@ -8,40 +8,38 @@
 #include <time.h>
 
 // ============================================================================
-// State & Uniforms
+// State & Uniforms (Default Master OFF saat login)
 // ============================================================================
 static bool  g_shaderEnabled       = false;
-static float g_aoIntensity         = 1.15f;
-static float g_aoRadius            = 0.95f;
+static float g_aoIntensity         = 1.10f;
+static float g_aoRadius            = 0.90f;
 static float g_bloomIntensity      = 0.45f;
 static float g_anamorphicIntensity = 0.00f;
 static float g_godraysIntensity    = 0.00f;
 static float g_sunX                = 0.50f;
-static float g_sunY                = 0.22f;
+static float g_sunY                = 0.20f;
 static float g_sunVis              = 0.00f;
 static float g_wetIntensity        = 0.00f;
-static float g_tiltShiftIntensity  = 0.00f;
 static float g_caIntensity         = 0.00f;
 static float g_grainIntensity      = 0.00f;
 static float g_timeSec             = 0.00f;
 static float g_levelsBlack         = 0.02f;
 static float g_levelsWhite         = 0.98f;
 static float g_ps2Intensity        = 0.00f;
-static float g_gradingIntensity    = 0.65f;
-static float g_saturation          = 1.08f;
-static float g_vignette            = 0.22f;
+static float g_gradingIntensity    = 0.60f;
+static float g_saturation          = 1.06f;
+static float g_vignette            = 0.20f;
 static float g_sharpness           = 0.28f;
-static float g_tonemap             = 0.32f;
-static float g_motionBlur          = 0.40f;
+static float g_tonemap             = 0.30f;
+static float g_motionBlur          = 0.35f;
 static float g_velX                = 0.00f;
 static float g_velY                = 0.00f;
 static float g_speedFactor         = 0.00f;
 static float g_fxaaStrength        = 0.75f;
-static float g_colormodIntensity   = 0.65f;
-static float g_colormodVibrance    = 0.35f;
-static float g_colormodTemp        = 0.10f;
+static float g_colormodIntensity   = 0.60f;
+static float g_colormodVibrance    = 0.30f;
+static float g_colormodTemp        = 0.08f;
 
-// 3D Camera State (untuk Wet Asphalt Raycast & Proyeksi 3D)
 static float g_camPosX = 0.0f, g_camPosY = 0.0f, g_camPosZ = 10.0f;
 static float g_camFwdX = 0.0f, g_camFwdY = 1.0f, g_camFwdZ = 0.0f;
 static float g_camUpX  = 0.0f, g_camUpY  = 0.0f, g_camUpZ  = 1.0f;
@@ -63,7 +61,6 @@ struct ShaderUniforms {
     float sunY;
     float sunVis;
     float wetIntensity;
-    float tiltShiftIntensity;
     float caIntensity;
     float grainIntensity;
     float timeSec;
@@ -94,6 +91,7 @@ struct ShaderUniforms {
     float camUpX;
     float camUpY;
     float camUpZ;
+    float _pad0;
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
@@ -101,15 +99,13 @@ static id<MTLRenderPipelineState> g_aoPipeline   = nil;
 static id<MTLRenderPipelineState> g_compPipeline = nil;
 static MTLPixelFormat             g_mtlFormat    = MTLPixelFormatInvalid;
 static id<MTLTexture>             g_mtlCopyTex   = nil;
-static id<MTLTexture>             g_mtlPrevTex   = nil;
 static id<MTLTexture>             g_mtlAOTex     = nil;
 static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
-static bool                       g_hasPrevFrame = false;
 static double                     g_startTime    = 0.0;
 
 // ============================================================================
-// Metal Shader (Hybrid 2D AO + 3D World-Space Effects, FP16 Optimized)
+// Metal Shader (FP16 Optimized, Bebas Artefak & Ringan)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -125,7 +121,6 @@ struct Uniforms {
     float sunY;
     float sunVis;
     float wetIntensity;
-    float tiltShiftIntensity;
     float caIntensity;
     float grainIntensity;
     float timeSec;
@@ -156,6 +151,7 @@ struct Uniforms {
     float camUpX;
     float camUpY;
     float camUpZ;
+    float _pad0;
 };
 
 struct VertexOut {
@@ -184,7 +180,7 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
-// Deteksi tepi teks/ikon HUD 1-piksel super tajam (dipanggil sekali per piksel)
+// Deteksi tepi tajam teks/ikon HUD 1-piksel agar HUD tetap bersih
 inline bool detectHUDCenter(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
@@ -287,7 +283,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     }
 
     float scale = max(u.resY, 1.0) / 1080.0;
-    float baseRadius = max(4.0, u.aoRadius * 20.0 * scale);
+    float baseRadius = max(4.0, u.aoRadius * 18.0 * scale);
     half normFactor = 1.0h / max(centerLuma + 0.16h, 0.24h);
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
 
@@ -307,17 +303,16 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         }
     }
 
-    totalAO = (totalAO / 12.0h) * half(u.aoIntensity * 1.25);
-    half horizonFade = half(smoothstep(0.14, 0.48, uv.y));
-    half occlusion = clamp(totalAO * horizonFade, 0.0h, 0.68h);
+    totalAO = (totalAO / 12.0h) * half(u.aoIntensity * 1.20);
+    half horizonFade = half(smoothstep(0.16, 0.48, uv.y));
+    half occlusion = clamp(totalAO * horizonFade, 0.0h, 0.65h);
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama (Hybrid 2D + 3D World-Space, Ringan FP16)
+// PASS 2: Komposit Utama (16 Shader Terkalibrasi, Bebas Artefak)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
-                                 texture2d<half> prevTex [[texture(2)]],
                                  constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
@@ -347,95 +342,58 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
               : base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 2. Chromatic Aberration (Lensa RGB Radial + Boost Kecepatan)
+    // 2. Chromatic Aberration (Pergeseran lensa RGB halus 2-6px di tepi layar)
     if (u.caIntensity > 0.005) {
         float2 radial = uv - 0.5;
         float r2 = dot(radial, radial);
-        float speedBoost = 1.0 + u.speedFactor * 0.85;
-        float caAmt = u.caIntensity * speedBoost * r2 * 0.042;
+        float speedBoost = 1.0 + u.speedFactor * 0.55;
+        float caAmt = u.caIntensity * speedBoost * r2 * 0.0085;
         if (caAmt > 0.0001) {
             float2 uvR = clamp(uv + radial * caAmt, float2(0.002), float2(0.998));
             float2 uvB = clamp(uv - radial * caAmt, float2(0.002), float2(0.998));
             half3 cR = colorTex.sample(s, uvR).rgb;
             half3 cB = colorTex.sample(s, uvB).rgb;
-            if (abs(getLuma(cR) - baseLuma) < 0.65h) col.r = cR.r;
-            if (abs(getLuma(cB) - baseLuma) < 0.65h) col.b = cB.b;
+            if (abs(getLuma(cR) - baseLuma) < 0.45h) col.r = cR.r;
+            if (abs(getLuma(cB) - baseLuma) < 0.45h) col.b = cB.b;
         }
     }
 
-    // 3. Tilt-Shift Bokeh (Blur Sinematik Tepi Atas-Bawah)
-    if (u.tiltShiftIntensity > 0.01) {
-        float edgeDist = abs(uv.y - 0.5);
-        float tsMask = smoothstep(0.14, 0.46, edgeDist);
-        if (tsMask > 0.02) {
-            constexpr float2 tsDirs[8] = {
-                float2(1.0, 0.0), float2(-1.0, 0.0),
-                float2(0.7071, 0.7071), float2(-0.7071, 0.7071),
-                float2(0.7071, -0.7071), float2(-0.7071, -0.7071),
-                float2(0.0, 1.0), float2(0.0, -1.0)
-            };
-            float rad = tsMask * u.tiltShiftIntensity * 16.0 * scale;
-            float ang = noise * 6.2831853;
-            float cs = cos(ang), sn = sin(ang);
-            half3 tsAcc = col;
-            half tsW = 1.0h;
-            for (int i = 0; i < 8; i++) {
-                float2 d = float2(tsDirs[i].x * cs - tsDirs[i].y * sn,
-                                  tsDirs[i].x * sn + tsDirs[i].y * cs);
-                float2 sUV = clamp(uv + d * texel * rad, float2(0.002), float2(0.998));
-                half3 sc = colorTex.sample(s, sUV).rgb;
-                if (abs(getLuma(sc) - baseLuma) < 0.68h) {
-                    tsAcc += sc;
-                    tsW += 1.0h;
-                }
-            }
-            col = tsAcc / tsW;
-        }
-    }
-
-    // 4. Smooth Camera & Speed Motion Blur
+    // 3. Smooth Camera & Speed Motion Blur (Tanpa ghosting frame lama)
     if (u.motionBlur > 0.01) {
         float2 centerDir = uv - 0.5;
         float dist = length(centerDir);
-        float radialMask = smoothstep(0.14, 0.85, dist);
+        float radialMask = smoothstep(0.18, 0.88, dist);
+        radialMask *= radialMask;
 
-        float2 rawVec = float2(u.velX, u.velY) * 0.038
-                      + centerDir * (u.speedFactor * 0.068 * radialMask);
+        float2 rawVec = float2(u.velX, u.velY) * 0.032
+                      + centerDir * (u.speedFactor * 0.052 * radialMask);
         rawVec *= u.motionBlur;
 
         float rawLen = length(rawVec);
-        float maxLen = 0.072;
+        float maxLen = 0.055;
         float compLen = (rawLen > 1e-5) ? (rawLen / (1.0 + rawLen / maxLen)) : 0.0;
         float2 blurVec = (rawLen > 1e-5) ? (rawVec * (compLen / rawLen)) : float2(0.0);
 
-        if (compLen > 0.0009) {
+        if (compLen > 0.0012) {
             half3 mbAccum = col;
             half mbWeight = 1.0h;
             float jitter = noise - 0.5;
 
             for (int i = 1; i <= 8; i++) {
-                float t = (float(i) + jitter * 0.75) / 8.5;
+                float t = (float(i) + jitter * 0.70) / 8.5;
                 float2 sUV = clamp(uv - blurVec * t, float2(0.002), float2(0.998));
                 half3 sc = colorTex.sample(s, sUV).rgb;
-                if (abs(getLuma(sc) - baseLuma) < 0.72h) {
+                if (abs(getLuma(sc) - baseLuma) < 0.65h) {
                     half w = half(0.5 + 0.5 * cos(t * 3.14159265));
                     mbAccum += sc * w;
                     mbWeight += w;
                 }
             }
             col = mbAccum / mbWeight;
-
-            float2 prevUV = clamp(uv - blurVec * 0.40, float2(0.002), float2(0.998));
-            half3 prevCol = prevTex.sample(s, prevUV).rgb;
-            if (abs(getLuma(prevCol) - baseLuma) < 0.72h) {
-                half motionMask = saturate(half(compLen * 24.0));
-                half temporalWeight = saturate(half(u.motionBlur * 0.25) * motionMask);
-                col = mix(col, prevCol, temporalWeight);
-            }
         }
     }
 
-    // 5. Bilateral 2D Screen-Space Ambient Occlusion
+    // 4. Bilateral 2D Screen-Space Ambient Occlusion
     if (useAO) {
         constexpr float2 o4[4] = { float2(2.5, 0.0), float2(-2.5, 0.0), float2(0.0, 2.5), float2(0.0, -2.5) };
         half ao = aoC.r;
@@ -449,7 +407,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= (1.0h - ao / wsum);
     }
 
-    // 6. 3D World-Space Wet Asphalt Sheen (Proyeksi Sinar Kamera ke Bidang Jalan 3D)
+    // 5. Wet Asphalt Sheen (Aspal basah menggelap + pantulan halus bebas garis vertikal)
     if (u.wetIntensity > 0.01) {
         float3 camFwd = normalize(float3(u.camFwdX, u.camFwdY, u.camFwdZ));
         float3 camUpIn = float3(u.camUpX, u.camUpY, u.camUpZ);
@@ -461,174 +419,188 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         float ndcY = (1.0 - uv.y * 2.0) * tanHalfFov;
         float3 rayDir = normalize(camFwd + camRight * ndcX + camUp * ndcY);
 
-        // Hanya aktif jika sinar 3D mengarah ke permukaan tanah (-Z di GTA SA)
-        if (rayDir.z < -0.025) {
-            float groundDist = clamp(1.85 / (-rayDir.z), 1.0, 90.0);
-            float distFade = 1.0 - smoothstep(16.0, 82.0, groundDist);
+        // Hanya aktif pada area jalanan bawah layar yang mengarah ke permukaan tanah
+        float lowerScreen = smoothstep(0.50, 0.68, uv.y);
+        if (rayDir.z < -0.05 && lowerScreen > 0.01) {
+            float groundDist = clamp(1.85 / (-rayDir.z), 1.5, 65.0);
+            float distFade = 1.0 - smoothstep(14.0, 58.0, groundDist);
 
-            // Koordinat 3D dunia nyata agar genangan terkunci di jalan saat mobil melaju
+            // Pola genangan halus yang terkunci di koordinat 3D dunia nyata
             float2 worldXY = float2(u.camPosX, u.camPosY) + rayDir.xy * groundDist;
-            float p1 = sin(worldXY.x * 0.24 + sin(worldXY.y * 0.19) * 1.4);
-            float p2 = cos(worldXY.y * 0.26 - cos(worldXY.x * 0.17) * 1.4);
-            float puddleMask = smoothstep(-0.20, 0.55, (p1 + p2) * 0.5);
+            float p1 = sin(worldXY.x * 0.22 + cos(worldXY.y * 0.18) * 1.1);
+            float p2 = cos(worldXY.y * 0.24 - sin(worldXY.x * 0.16) * 1.1);
+            float puddle = smoothstep(-0.25, 0.45, (p1 + p2) * 0.5);
 
-            // Cek saturasi rendah (aspal/beton)
+            // Hanya aktif pada aspal gelap/sedang (kecualikan marka jalan putih & rumput hijau)
             half maxC = max(col.r, max(col.g, col.b));
             half minC = min(col.r, min(col.g, col.b));
-            half neutralMat = 1.0h - smoothstep(0.14h, 0.42h, maxC - minC);
+            half lowSat = 1.0h - smoothstep(0.10h, 0.30h, maxC - minC);
+            half darkRoad = 1.0h - smoothstep(0.38h, 0.58h, baseLuma);
 
-            // Vektor pantulan 3D ke langit/lampu atas
-            float3 reflDir = float3(rayDir.x, rayDir.y, -rayDir.z);
-            float denom = max(dot(reflDir, camFwd), 0.15);
-            float rNdcX = dot(reflDir, camRight) / (denom * aspect * tanHalfFov);
-            float rNdcY = dot(reflDir, camUp) / (denom * tanHalfFov);
-            float2 reflUV = clamp(float2(rNdcX * 0.5 + 0.5, 0.5 - rNdcY * 0.5), float2(0.004), float2(0.996));
+            float wetStrength = lowerScreen * distFade * puddle * u.wetIntensity;
+            half roadMask = half(saturate(wetStrength)) * lowSat * darkRoad;
 
-            half3 reflCol = colorTex.sample(s, reflUV).rgb;
-            half fresnel = half(pow(1.0 - saturate(-rayDir.z), 2.5));
-            half wetMask = half(distFade * puddleMask * u.wetIntensity) * neutralMat * (0.28h + 0.72h * fresnel);
+            if (roadMask > 0.005h) {
+                // Aspal basah menjadi lebih gelap & kontras (efek fisika aspal basah)
+                col *= (1.0h - roadMask * 0.24h);
 
-            col = mix(col, max(col * 0.88h, reflCol * 1.22h), saturate(wetMask * 0.72h));
+                // Ambil pantulan lembut dari area atas tanpa pernah clamp ke garis tepi layar
+                float2 ripple = float2(sin(worldXY.y * 3.5) * 0.004, cos(worldXY.x * 3.5) * 0.003);
+                float reflShiftY = clamp((uv.y - 0.48) * 0.75, 0.04, 0.36);
+                float2 rUV = uv - float2(0.0, reflShiftY) + ripple;
+
+                // Fade total jika koordinat pantulan mendekati batas atas layar (mencegah garis vertikal!)
+                float edgeFade = smoothstep(0.06, 0.24, rUV.y) *
+                                 smoothstep(0.03, 0.12, rUV.x) *
+                                 smoothstep(0.97, 0.88, rUV.x);
+
+                if (edgeFade > 0.01) {
+                    float bRad = 10.0 * scale;
+                    half3 reflSample = 0.25h * (
+                        colorTex.sample(s, clamp(rUV + float2(-bRad, -bRad) * texel, float2(0.02), float2(0.98))).rgb +
+                        colorTex.sample(s, clamp(rUV + float2( bRad, -bRad) * texel, float2(0.02), float2(0.98))).rgb +
+                        colorTex.sample(s, clamp(rUV + float2(-bRad,  bRad) * texel, float2(0.02), float2(0.98))).rgb +
+                        colorTex.sample(s, clamp(rUV + float2( bRad,  bRad) * texel, float2(0.02), float2(0.98))).rgb
+                    );
+                    half reflLuma = getLuma(reflSample);
+                    half reflWeight = smoothstep(0.22h, 0.85h, reflLuma);
+                    half fresnel = half(pow(1.0 - saturate(-rayDir.z), 2.0));
+                    half finalRefl = roadMask * half(edgeFade) * (0.25h + 0.75h * fresnel) * (0.35h + 0.65h * reflWeight);
+                    col = mix(col, max(col, reflSample * 1.15h), saturate(finalRefl * 0.65h));
+                }
+            }
         }
     }
 
-    // 7. Adaptive Sharpen (Setelah FXAA agar halus tapi tajam)
+    // 6. Adaptive Sharpen (Bersih tanpa merusak anti-aliasing FXAA)
     if (u.sharpness > 0.01) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
         half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb;
         half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
         half3 blur = 0.25h * (nL + nR + nD + nU);
-        half edgeMag = abs(getLuma(col) - getLuma(blur));
-        // Redam sharpen pada tepi kontras ekstrem agar tidak menimbulkan gerigi ulang
-        half edgeGuard = 1.0h - smoothstep(0.12h, 0.35h, edgeMag);
-        half3 detail = clamp(col - blur, -0.14h, 0.14h);
-        col += detail * half(u.sharpness * 1.05) * edgeGuard;
+        half edgeMag = abs(baseLuma - getLuma(blur));
+        half edgeGuard = 1.0h - smoothstep(0.10h, 0.30h, edgeMag);
+        half3 detail = clamp(base.rgb - blur, -0.12h, 0.12h);
+        col += detail * half(u.sharpness * 0.95) * edgeGuard;
     }
 
-    // 8. Smooth 12-Tap Dual-Ring Bloom
+    // 7. Highlight-Only Bloom (Hanya menyala pada sumber cahaya terang > 0.78)
     if (u.bloomIntensity > 0.01) {
         constexpr float2 dirsInner[4] = {
             float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
         };
-        constexpr float2 dirsOuter[8] = {
+        constexpr float2 dirsOuter[4] = {
             float2(0.7071, 0.7071), float2(-0.7071, 0.7071),
-            float2(0.7071, -0.7071), float2(-0.7071, -0.7071),
-            float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
+            float2(0.7071, -0.7071), float2(-0.7071, -0.7071)
         };
         float r1 = 6.0 * scale;
-        float r2 = 16.0 * scale;
+        float r2 = 15.0 * scale;
         half3 acc = half3(0.0h);
         for (int i = 0; i < 4; i++) {
             float2 uv1 = clamp(uv + dirsInner[i] * r1 * texel, float2(0.002), float2(0.998));
-            half3 c1 = colorTex.sample(s, uv1).rgb;
-            half l1 = getLuma(c1);
-            half w1 = smoothstep(0.60h, 0.94h, l1);
-            acc += c1 * w1 * w1;
-        }
-        for (int i = 0; i < 8; i++) {
             float2 uv2 = clamp(uv + dirsOuter[i] * r2 * texel, float2(0.002), float2(0.998));
+            half3 c1 = colorTex.sample(s, uv1).rgb;
+            half w1 = smoothstep(0.78h, 0.98h, getLuma(c1));
+            acc += c1 * w1;
+
             half3 c2 = colorTex.sample(s, uv2).rgb;
-            half l2 = getLuma(c2);
-            half w2 = smoothstep(0.60h, 0.94h, l2);
-            acc += c2 * w2 * w2 * 0.75h;
+            half w2 = smoothstep(0.78h, 0.98h, getLuma(c2));
+            acc += c2 * w2 * 0.80h;
         }
-        col += (acc / 8.5h) * half(u.bloomIntensity * 1.15);
+        col += (acc / 7.2h) * half(u.bloomIntensity * 0.95);
     }
 
-    // 9. Anamorphic Glare (8-Tap Smooth Horizontal Headlight Streak)
+    // 8. Anamorphic Glare (Garis kilau horizontal khusus lampu mobil/jalan > 0.82)
     if (u.anamorphicIntensity > 0.01) {
-        constexpr float anamOffsets[8] = { -1.0, -0.72, -0.45, -0.18, 0.18, 0.45, 0.72, 1.0 };
-        float streakW = 72.0 * scale;
+        constexpr float anamOffsets[8] = { -1.0, -0.70, -0.42, -0.16, 0.16, 0.42, 0.70, 1.0 };
+        float streakW = 64.0 * scale;
         half3 anamAcc = half3(0.0h);
         for (int i = 0; i < 8; i++) {
             float2 sUV = clamp(float2(uv.x + anamOffsets[i] * streakW * texel.x, uv.y), float2(0.002), float2(0.998));
             half3 sc = colorTex.sample(s, sUV).rgb;
-            half sl = getLuma(sc);
             half w = half(1.0 - abs(anamOffsets[i]) * 0.55);
-            half bright = smoothstep(0.64h, 0.95h, sl);
-            anamAcc += sc * bright * bright * w;
+            half bright = smoothstep(0.82h, 0.99h, getLuma(sc));
+            anamAcc += sc * bright * w;
         }
-        half3 anamTint = half3(0.86h, 0.96h, 1.14h);
-        col += (anamAcc / 4.2h) * anamTint * half(u.anamorphicIntensity * 1.25);
+        half3 anamTint = half3(0.88h, 0.96h, 1.12h);
+        col += (anamAcc / 4.2h) * anamTint * half(u.anamorphicIntensity * 1.15);
     }
 
-    // 10. 3D-Projected Volumetric God Rays / Sun Shafts
+    // 9. 3D-Projected God Rays (Hanya dari langit atas > 0.76 agar objek darat tidak bocor)
     if (u.godraysIntensity > 0.01 && u.sunVis > 0.01) {
         float2 sunPos = float2(u.sunX, u.sunY);
-        float2 deltaUV = (uv - sunPos) * (0.55 / 10.0);
+        float2 deltaUV = (uv - sunPos) * (0.45 / 8.0);
         float2 curUV = uv;
         float decay = 1.0;
         half3 rayAcc = half3(0.0h);
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 8; i++) {
             curUV -= deltaUV * (0.75 + 0.5 * noise);
             float2 sUV = clamp(curUV, float2(0.002), float2(0.998));
-            half3 sc = colorTex.sample(s, sUV).rgb;
-            half sl = getLuma(sc);
-            half skyMask = smoothstep(0.55h, 0.92h, sl);
-            rayAcc += sc * skyMask * half(decay);
-            decay *= 0.91;
+            // Hanya ambil cahaya langit atas (uv.y < 0.45)
+            float upperSky = 1.0 - smoothstep(0.24, 0.46, sUV.y);
+            if (upperSky > 0.01) {
+                half3 sc = colorTex.sample(s, sUV).rgb;
+                half skyBright = smoothstep(0.76h, 0.97h, getLuma(sc));
+                rayAcc += sc * skyBright * half(upperSky * decay);
+            }
+            decay *= 0.90;
         }
-        float sunDistFade = 1.0 - smoothstep(0.25, 1.35, length((uv - sunPos) * float2(aspect, 1.0)));
-        half3 sunTint = half3(1.10h, 0.98h, 0.82h);
-        col += (rayAcc / 7.5h) * sunTint * half(u.godraysIntensity * u.sunVis * sunDistFade * 1.15);
+        float sunDistFade = 1.0 - smoothstep(0.20, 1.05, length((uv - sunPos) * float2(aspect, 1.0)));
+        half3 sunTint = half3(1.08h, 0.98h, 0.84h);
+        col += (rayAcc / 6.5h) * sunTint * half(u.godraysIntensity * u.sunVis * sunDistFade * 0.95);
     }
 
-    // 11. PS2 Classic Atmosphere (Golden Haze & Dual-Radius Warm Diffusion)
+    // 10. PS2 Classic Look (Golden-Amber Atmosphere & Crisp Highlight Warmth)
     if (u.ps2Intensity > 0.01) {
         half p = half(saturate(u.ps2Intensity));
-        float rPS2 = 6.5 * scale;
-        half3 blurPS2 = 0.25h * (
-            colorTex.sample(s, clamp(uv + float2( rPS2,  rPS2 * 0.7) * texel, float2(0.002), float2(0.998))).rgb +
-            colorTex.sample(s, clamp(uv + float2(-rPS2, -rPS2 * 0.7) * texel, float2(0.002), float2(0.998))).rgb +
-            colorTex.sample(s, clamp(uv + float2( rPS2 * 0.7, -rPS2) * texel, float2(0.002), float2(0.998))).rgb +
-            colorTex.sample(s, clamp(uv + float2(-rPS2 * 0.7,  rPS2) * texel, float2(0.002), float2(0.998))).rgb
-        );
-        half3 goldenTint = half3(1.14h, 0.99h, 0.78h);
-        half3 ps2Col = mix(col, max(col, blurPS2 * 1.08h), 0.45h * p) * mix(half3(1.0h), goldenTint, 0.72h * p);
+        half3 goldenTint = half3(1.12h, 0.99h, 0.80h);
+        half l = getLuma(col);
+        half3 warmHaze = mix(half3(1.02h, 0.98h, 0.92h), goldenTint, smoothstep(0.20h, 0.80h, l));
+        half3 ps2Col = col * mix(half3(1.0h), warmHaze, 0.85h * p);
         col = mix(col, saturate(ps2Col), p);
     }
 
-    // 12. Levels (Black & White Point)
+    // 11. Levels (Black & White Point)
     half blk = half(clamp(u.levelsBlack, 0.0, 0.35));
     half wht = half(clamp(u.levelsWhite, 0.65, 1.0));
     if (blk > 0.001h || wht < 0.999h) {
         col = saturate((col - blk) / max(wht - blk, 0.05h));
     }
 
-    // 13. Filmic ACES Tonemap
+    // 12. Filmic ACES Tonemap
     if (u.tonemap > 0.01) {
-        col = mix(col, acesFilm(col * 1.05h), half(saturate(u.tonemap)));
+        col = mix(col, acesFilm(col * 1.04h), half(saturate(u.tonemap)));
     }
 
-    // 14. ColorMod GTA SA
+    // 13. ColorMod GTA SA
     if (u.colormodIntensity > 0.005 || abs(u.colormodVibrance) > 0.005 || abs(u.colormodTemp) > 0.005) {
         col = applyColorMod(col, u.colormodIntensity, u.colormodVibrance, u.colormodTemp);
     }
 
-    // 15. Color Grading
+    // 14. Color Grading
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
-        half3 graded = (col - 0.5h) * (1.0h + 0.18h * g) + 0.5h;
+        half3 graded = (col - 0.5h) * (1.0h + 0.16h * g) + 0.5h;
         half l = getLuma(col);
-        half3 tint = mix(half3(0.96h, 1.0h, 1.05h), half3(1.04h, 1.0h, 0.95h), smoothstep(0.25h, 0.75h, l));
-        graded *= mix(half3(1.0h), tint, saturate(0.5h * g));
-        col = mix(col, saturate(graded), saturate(g * 0.8h));
+        half3 tint = mix(half3(0.96h, 1.0h, 1.04h), half3(1.04h, 1.0h, 0.95h), smoothstep(0.25h, 0.75h, l));
+        graded *= mix(half3(1.0h), tint, saturate(0.45h * g));
+        col = mix(col, saturate(graded), saturate(g * 0.75h));
     }
 
-    // 16. Saturation, Vignette & Animated Film Grain
+    // 15. Saturation, Vignette & Film Grain
     col = mix(half3(getLuma(col)), col, half(u.saturation));
 
     if (u.vignette > 0.01) {
         half d = half(length((uv - 0.5) * 1.4142));
-        half v = smoothstep(0.35h, 1.0h, d);
-        col *= 1.0h - half(u.vignette) * v * v * 0.7h;
+        half v = smoothstep(0.38h, 1.0h, d);
+        col *= 1.0h - half(u.vignette) * v * v * 0.65h;
     }
 
     if (u.grainIntensity > 0.005) {
         float gNoise = ignNoise(in.position.xy + fract(u.timeSec * 60.0) * 173.0) - 0.5;
         half midMask = 1.0h - smoothstep(0.65h, 1.0h, getLuma(col)) * 0.65h;
-        col += half(gNoise * u.grainIntensity * 0.12) * midMask;
+        col += half(gNoise * u.grainIntensity * 0.10) * midMask;
     } else {
         col += half((noise - 0.5) / 255.0);
     }
@@ -679,13 +651,11 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
     Class tdCls = objc_getClass("MTLTextureDescriptor");
     if (!tdCls) return false;
 
-    if (!g_mtlCopyTex || !g_mtlPrevTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h || g_mtlCopyTex.pixelFormat != format) {
+    if (!g_mtlCopyTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h || g_mtlCopyTex.pixelFormat != format) {
         MTLTextureDescriptor *td = [tdCls texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         g_mtlCopyTex = [device newTextureWithDescriptor:td];
-        g_mtlPrevTex = [device newTextureWithDescriptor:td];
-        g_hasPrevFrame = false;
 
         MTLTextureDescriptor *aoTd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w/2 height:h/2 mipmapped:NO];
         aoTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
@@ -696,7 +666,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         g_mtlH = h;
     }
 
-    return (g_aoPipeline && g_compPipeline && g_mtlCopyTex && g_mtlPrevTex && g_mtlAOTex);
+    return (g_aoPipeline && g_compPipeline && g_mtlCopyTex && g_mtlAOTex);
 }
 
 static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
@@ -723,32 +693,24 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     g_timeSec = (float)(nowSec - g_startTime);
 
     bool runAOPass = (g_aoIntensity > 0.01f);
-    bool runMBlur  = (g_motionBlur > 0.01f);
 
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
     if (!blit) return;
     [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                sourceSize:MTLSizeMake(w, h, 1) toTexture:g_mtlCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    if (runMBlur && !g_hasPrevFrame) {
-        [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(w, h, 1) toTexture:g_mtlPrevTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-        g_hasPrevFrame = true;
-    } else if (!runMBlur) {
-        g_hasPrevFrame = false;
-    }
     [blit endEncoding];
 
     ShaderUniforms u = {
         g_aoIntensity, g_aoRadius, g_bloomIntensity, g_anamorphicIntensity,
         g_godraysIntensity, g_sunX, g_sunY, g_sunVis,
-        g_wetIntensity, g_tiltShiftIntensity, g_caIntensity, g_grainIntensity,
-        g_timeSec, g_levelsBlack, g_levelsWhite, g_ps2Intensity,
-        g_gradingIntensity, (float)w, (float)h, g_saturation,
-        g_vignette, g_sharpness, g_tonemap, g_motionBlur,
-        g_velX, g_velY, g_speedFactor, g_fxaaStrength,
-        g_colormodIntensity, g_colormodVibrance, g_colormodTemp, g_camPosX,
-        g_camPosY, g_camPosZ, g_camFwdX, g_camFwdY,
-        g_camFwdZ, g_camUpX, g_camUpY, g_camUpZ
+        g_wetIntensity, g_caIntensity, g_grainIntensity, g_timeSec,
+        g_levelsBlack, g_levelsWhite, g_ps2Intensity, g_gradingIntensity,
+        (float)w, (float)h, g_saturation, g_vignette,
+        g_sharpness, g_tonemap, g_motionBlur, g_velX,
+        g_velY, g_speedFactor, g_fxaaStrength, g_colormodIntensity,
+        g_colormodVibrance, g_colormodTemp, g_camPosX, g_camPosY,
+        g_camPosZ, g_camFwdX, g_camFwdY, g_camFwdZ,
+        g_camUpX, g_camUpY, g_camUpZ, 0.0f
     };
 
     if (runAOPass) {
@@ -774,16 +736,9 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc setRenderPipelineState:g_compPipeline];
     [compEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
     [compEnc setFragmentTexture:g_mtlAOTex atIndex:1];
-    [compEnc setFragmentTexture:g_mtlPrevTex atIndex:2];
     [compEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
     [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [compEnc endEncoding];
-
-    if (runMBlur) {
-        id<MTLTexture> tmp = g_mtlPrevTex;
-        g_mtlPrevTex = g_mtlCopyTex;
-        g_mtlCopyTex = tmp;
-    }
 
     g_drawnFrames++;
     snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "Optimal (2-Pass)" : "Ringan (1-Pass)");
@@ -793,10 +748,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 // C Exports & Metal Present Hooks
 // ============================================================================
 extern "C" {
-    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled) {
-        g_shaderEnabled = enabled;
-        if (!enabled) g_hasPrevFrame = false;
-    }
+    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)      { g_shaderEnabled = enabled; }
     __attribute__((visibility("default"))) void SetSSAOIntensity(float val)       { g_aoIntensity = val; }
     __attribute__((visibility("default"))) void SetSSAORadius(float val)          { g_aoRadius = val; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float val)      { g_bloomIntensity = val; }
@@ -806,7 +758,6 @@ extern "C" {
         g_sunX = x; g_sunY = y; g_sunVis = vis;
     }
     __attribute__((visibility("default"))) void SetWetIntensity(float val)        { g_wetIntensity = val; }
-    __attribute__((visibility("default"))) void SetTiltShiftIntensity(float val)  { g_tiltShiftIntensity = val; }
     __attribute__((visibility("default"))) void SetCAIntensity(float val)         { g_caIntensity = val; }
     __attribute__((visibility("default"))) void SetGrainIntensity(float val)      { g_grainIntensity = val; }
     __attribute__((visibility("default"))) void SetLevelsBlack(float val)         { g_levelsBlack = val; }
