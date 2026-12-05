@@ -14,12 +14,10 @@
 #include <string.h>
 #include <stdio.h>
 
-// Default OFF saat login (dikontrol via Lua /ssao)
 static float g_ssaoIntensity = 1.45f;
 static float g_ssaoRadius = 1.0f;
 static bool g_ssaoEnabled = false;
 
-// Diagnostik
 static volatile int g_presentFrames = 0;
 static volatile int g_preHudFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -40,135 +38,100 @@ static GLuint customFBO = 0;
 static int texWidth = 0;
 static int texHeight = 0;
 
-// --- VERTEX SHADER ---
-static const char* vsSource = R"(
-    attribute vec2 a_pos;
-    attribute vec2 a_uv;
-    varying vec2 v_uv;
-    void main() {
-        gl_Position = vec4(a_pos, 0.0, 1.0);
-        v_uv = a_uv;
-    }
-)";
+static const char* vsSource =
+    "attribute vec2 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "    v_uv = a_uv;\n"
+    "}\n";
 
-// --- FRAGMENT SHADER (3D Depth SSAO + Soft Contact Fallback) ---
-static const char* fsSource = R"(
-    precision highp float;
-    varying vec2 v_uv;
-    uniform sampler2D u_colorTex;
-    uniform sampler2D u_depthTex;
-    uniform int u_hasDepth;
-    uniform float u_intensity;
-    uniform float u_radius;
-    uniform vec2 u_res;
-
-    float getLuma(vec3 c) {
-        return dot(c, vec3(0.299, 0.587, 0.114));
-    }
-
-    float getLinearDepth(vec2 uv) {
-        float z = texture2D(u_depthTex, uv).r;
-        float n = 0.25;
-        float f = 350.0;
-        return (2.0 * n * f) / (f + n - (z * 2.0 - 1.0) * (f - n));
-    }
-
-    void main() {
-        vec4 baseColor = texture2D(u_colorTex, v_uv);
-        vec2 texel = 1.0 / u_res;
-
-        vec2 poisson[16];
-        poisson[0]  = vec2(-0.326, -0.406);
-        poisson[1]  = vec2(-0.840, -0.074);
-        poisson[2]  = vec2(-0.696,  0.457);
-        poisson[3]  = vec2(-0.203,  0.621);
-        poisson[4]  = vec2( 0.962, -0.195);
-        poisson[5]  = vec2( 0.473, -0.480);
-        poisson[6]  = vec2( 0.519,  0.767);
-        poisson[7]  = vec2( 0.185, -0.893);
-        poisson[8]  = vec2( 0.507,  0.064);
-        poisson[9]  = vec2( 0.896,  0.412);
-        poisson[10] = vec2(-0.322, -0.933);
-        poisson[11] = vec2(-0.792, -0.598);
-        poisson[12] = vec2(-0.140,  0.170);
-        poisson[13] = vec2( 0.200, -0.130);
-        poisson[14] = vec2(-0.220, -0.180);
-        poisson[15] = vec2( 0.160,  0.210);
-
-        if (u_hasDepth == 1) {
-            float rawZ = texture2D(u_depthTex, v_uv).r;
-            if (rawZ >= 0.9992) {
-                gl_FragColor = baseColor;
-                return;
-            }
-
-            float centerZ = getLinearDepth(v_uv);
-            float zL = getLinearDepth(v_uv - vec2(texel.x, 0.0));
-            float zR = getLinearDepth(v_uv + vec2(texel.x, 0.0));
-            float zD = getLinearDepth(v_uv - vec2(0.0, texel.y));
-            float zU = getLinearDepth(v_uv + vec2(0.0, texel.y));
-
-            vec3 normal = normalize(vec3((zL - zR), (zD - zU), texel.x * centerZ * 2.5));
-
-            float screenRadius = clamp((u_radius * 28.0) / max(centerZ * 0.14, 1.0), 3.0, 42.0);
-            float worldRange = max(0.35, u_radius * 1.35);
-
-            float ao = 0.0;
-            for (int i = 0; i < 16; i++) {
-                float ringScale = (i >= 12) ? 0.32 : 1.0;
-                vec2 sampleUV = clamp(v_uv + poisson[i] * texel * screenRadius * ringScale, vec2(0.002), vec2(0.998));
-                float sampleZ = getLinearDepth(sampleUV);
-
-                float depthDiff = centerZ - sampleZ;
-                if (depthDiff > 0.015 && depthDiff < worldRange) {
-                    vec3 dir = normalize(vec3(poisson[i] * ringScale, depthDiff * 1.5));
-                    float facing = max(0.0, dot(normal, dir));
-                    float rangeCheck = 1.0 - smoothstep(worldRange * 0.45, worldRange, depthDiff);
-                    ao += (0.45 + 0.55 * facing) * rangeCheck;
-                }
-            }
-
-            ao = (ao / 16.0) * u_intensity * 1.85;
-            float distFade = 1.0 - smoothstep(65.0, 160.0, centerZ);
-            float occlusion = clamp(ao * distFade, 0.0, 0.82);
-
-            vec3 shaded = baseColor.rgb * (1.0 - occlusion);
-            gl_FragColor = vec4(shaded, baseColor.a);
-        } else {
-            float centerLuma = getLuma(baseColor.rgb);
-
-            float nL = getLuma(texture2D(u_colorTex, v_uv + vec2(-texel.x, 0.0)).rgb);
-            float nR = getLuma(texture2D(u_colorTex, v_uv + vec2( texel.x, 0.0)).rgb);
-            float nD = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, -texel.y)).rgb);
-            float nU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0,  texel.y)).rgb);
-            float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)),
-                                  max(abs(nD - centerLuma), abs(nU - centerLuma)));
-            if (sharpEdge > 0.52 || (centerLuma > 0.62 && v_uv.y > 0.55)) {
-                gl_FragColor = baseColor;
-                return;
-            }
-
-            float ao = 0.0;
-            float baseRadius = max(5.0, u_radius * 28.0);
-            float normFactor = 1.0 / max(centerLuma + 0.12, 0.18);
-
-            for (int i = 0; i < 16; i++) {
-                float scale = (i >= 12) ? (baseRadius * 0.28) : baseRadius;
-                vec2 sampleUV = clamp(v_uv + poisson[i] * texel * scale, vec2(0.002), vec2(0.998));
-                float sampleLuma = getLuma(texture2D(u_colorTex, sampleUV).rgb);
-                float diff = (sampleLuma - centerLuma) * normFactor;
-                if (diff > 0.02) {
-                    ao += clamp(diff * 1.45, 0.0, 1.0) * (1.0 - smoothstep(0.65, 1.45, diff));
-                }
-            }
-
-            ao = (ao / 16.0) * u_intensity * 1.35;
-            float horizonFade = 1.0 - smoothstep(0.45, 0.88, v_uv.y);
-            float occlusion = clamp(ao * mix(0.4, 1.0, horizonFade), 0.0, 0.78);
-            gl_FragColor = vec4(baseColor.rgb * (1.0 - occlusion), baseColor.a);
-        }
-    }
-)";
+static const char* fsSource =
+    "precision highp float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_colorTex;\n"
+    "uniform sampler2D u_depthTex;\n"
+    "uniform int u_hasDepth;\n"
+    "uniform float u_intensity;\n"
+    "uniform float u_radius;\n"
+    "uniform vec2 u_res;\n"
+    "float getLuma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+    "float getLinearDepth(vec2 uv) {\n"
+    "    float z = texture2D(u_depthTex, uv).r;\n"
+    "    float n = 0.25;\n"
+    "    float f = 350.0;\n"
+    "    return (2.0 * n * f) / (f + n - (z * 2.0 - 1.0) * (f - n));\n"
+    "}\n"
+    "void main() {\n"
+    "    vec4 baseColor = texture2D(u_colorTex, v_uv);\n"
+    "    vec2 texel = 1.0 / u_res;\n"
+    "    vec2 poisson[16];\n"
+    "    poisson[0]  = vec2(-0.326, -0.406); poisson[1]  = vec2(-0.840, -0.074);\n"
+    "    poisson[2]  = vec2(-0.696,  0.457); poisson[3]  = vec2(-0.203,  0.621);\n"
+    "    poisson[4]  = vec2( 0.962, -0.195); poisson[5]  = vec2( 0.473, -0.480);\n"
+    "    poisson[6]  = vec2( 0.519,  0.767); poisson[7]  = vec2( 0.185, -0.893);\n"
+    "    poisson[8]  = vec2( 0.507,  0.064); poisson[9]  = vec2( 0.896,  0.412);\n"
+    "    poisson[10] = vec2(-0.322, -0.933); poisson[11] = vec2(-0.792, -0.598);\n"
+    "    poisson[12] = vec2(-0.140,  0.170); poisson[13] = vec2( 0.200, -0.130);\n"
+    "    poisson[14] = vec2(-0.220, -0.180); poisson[15] = vec2( 0.160,  0.210);\n"
+    "    if (u_hasDepth == 1) {\n"
+    "        float rawZ = texture2D(u_depthTex, v_uv).r;\n"
+    "        if (rawZ >= 0.9992) { gl_FragColor = baseColor; return; }\n"
+    "        float centerZ = getLinearDepth(v_uv);\n"
+    "        float zL = getLinearDepth(v_uv - vec2(texel.x, 0.0));\n"
+    "        float zR = getLinearDepth(v_uv + vec2(texel.x, 0.0));\n"
+    "        float zD = getLinearDepth(v_uv - vec2(0.0, texel.y));\n"
+    "        float zU = getLinearDepth(v_uv + vec2(0.0, texel.y));\n"
+    "        vec3 normal = normalize(vec3((zL - zR), (zD - zU), texel.x * centerZ * 2.5));\n"
+    "        float screenRadius = clamp((u_radius * 28.0) / max(centerZ * 0.14, 1.0), 3.0, 42.0);\n"
+    "        float worldRange = max(0.35, u_radius * 1.35);\n"
+    "        float ao = 0.0;\n"
+    "        for (int i = 0; i < 16; i++) {\n"
+    "            float ringScale = (i >= 12) ? 0.32 : 1.0;\n"
+    "            vec2 sampleUV = clamp(v_uv + poisson[i] * texel * screenRadius * ringScale, vec2(0.002), vec2(0.998));\n"
+    "            float sampleZ = getLinearDepth(sampleUV);\n"
+    "            float depthDiff = centerZ - sampleZ;\n"
+    "            if (depthDiff > 0.015 && depthDiff < worldRange) {\n"
+    "                vec3 dir = normalize(vec3(poisson[i] * ringScale, depthDiff * 1.5));\n"
+    "                float facing = max(0.0, dot(normal, dir));\n"
+    "                float rangeCheck = 1.0 - smoothstep(worldRange * 0.45, worldRange, depthDiff);\n"
+    "                ao += (0.45 + 0.55 * facing) * rangeCheck;\n"
+    "            }\n"
+    "        }\n"
+    "        ao = (ao / 16.0) * u_intensity * 1.85;\n"
+    "        float distFade = 1.0 - smoothstep(65.0, 160.0, centerZ);\n"
+    "        float occlusion = clamp(ao * distFade, 0.0, 0.82);\n"
+    "        gl_FragColor = vec4(baseColor.rgb * (1.0 - occlusion), baseColor.a);\n"
+    "    } else {\n"
+    "        float centerLuma = getLuma(baseColor.rgb);\n"
+    "        float nL = getLuma(texture2D(u_colorTex, v_uv + vec2(-texel.x, 0.0)).rgb);\n"
+    "        float nR = getLuma(texture2D(u_colorTex, v_uv + vec2( texel.x, 0.0)).rgb);\n"
+    "        float nD = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, -texel.y)).rgb);\n"
+    "        float nU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0,  texel.y)).rgb);\n"
+    "        float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)), max(abs(nD - centerLuma), abs(nU - centerLuma)));\n"
+    "        if (sharpEdge > 0.52 || (centerLuma > 0.62 && v_uv.y > 0.55)) {\n"
+    "            gl_FragColor = baseColor;\n"
+    "            return;\n"
+    "        }\n"
+    "        float ao = 0.0;\n"
+    "        float baseRadius = max(5.0, u_radius * 28.0);\n"
+    "        float normFactor = 1.0 / max(centerLuma + 0.12, 0.18);\n"
+    "        for (int i = 0; i < 16; i++) {\n"
+    "            float scale = (i >= 12) ? (baseRadius * 0.28) : baseRadius;\n"
+    "            vec2 sampleUV = clamp(v_uv + poisson[i] * texel * scale, vec2(0.002), vec2(0.998));\n"
+    "            float sampleLuma = getLuma(texture2D(u_colorTex, sampleUV).rgb);\n"
+    "            float diff = (sampleLuma - centerLuma) * normFactor;\n"
+    "            if (diff > 0.02) {\n"
+    "                ao += clamp(diff * 1.45, 0.0, 1.0) * (1.0 - smoothstep(0.65, 1.45, diff));\n"
+    "            }\n"
+    "        }\n"
+    "        ao = (ao / 16.0) * u_intensity * 1.35;\n"
+    "        float horizonFade = 1.0 - smoothstep(0.45, 0.88, v_uv.y);\n"
+    "        float occlusion = clamp(ao * mix(0.4, 1.0, horizonFade), 0.0, 0.78);\n"
+    "        gl_FragColor = vec4(baseColor.rgb * (1.0 - occlusion), baseColor.a);\n"
+    "    }\n"
+    "}\n";
 
 static GLuint CompileShader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -176,10 +139,7 @@ static GLuint CompileShader(GLenum type, const char* src) {
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        glDeleteShader(s);
-        return 0;
-    }
+    if (!ok) { glDeleteShader(s); return 0; }
     return s;
 }
 
@@ -196,19 +156,11 @@ static bool SetupGraphics(int w, int h) {
 
         GLint linked = 0;
         glGetProgramiv(ssaoProgram, GL_LINK_STATUS, &linked);
-        if (!linked) {
-            glDeleteProgram(ssaoProgram);
-            ssaoProgram = 0;
-            return false;
-        }
+        if (!linked) { glDeleteProgram(ssaoProgram); ssaoProgram = 0; return false; }
 
         GLfloat quadVertices[] = {
-            -1.0f,  1.0f,  0.0f, 1.0f,
-            -1.0f, -1.0f,  0.0f, 0.0f,
-             1.0f, -1.0f,  1.0f, 0.0f,
-            -1.0f,  1.0f,  0.0f, 1.0f,
-             1.0f, -1.0f,  1.0f, 0.0f,
-             1.0f,  1.0f,  1.0f, 1.0f
+            -1.0f,  1.0f, 0.0f, 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f,
+            -1.0f,  1.0f, 0.0f, 1.0f,  1.0f, -1.0f, 1.0f, 0.0f, 1.0f,  1.0f, 1.0f, 1.0f
         };
         glGenBuffers(1, &quadVBO);
         glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
@@ -231,7 +183,6 @@ static bool SetupGraphics(int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
         glBindFramebuffer(GL_FRAMEBUFFER, colorResolveFBO);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, screenTex, 0);
 
@@ -243,7 +194,6 @@ static bool SetupGraphics(int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
         glBindFramebuffer(GL_FRAMEBUFFER, depthResolveFBO);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTex, 0);
     }
@@ -326,9 +276,7 @@ static void ExecuteSSAOPass(bool isPreHUD) {
                 while (glGetError() != GL_NO_ERROR) {}
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depthResolveFBO);
                 glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-                if (glGetError() == GL_NO_ERROR) {
-                    hasDepth = 1;
-                }
+                if (glGetError() == GL_NO_ERROR) hasDepth = 1;
             }
             g_depthActive = hasDepth;
 
@@ -384,7 +332,6 @@ static void ExecuteSSAOPass(bool isPreHUD) {
     if (wasCull)    glEnable(GL_CULL_FACE);
 }
 
-// --- EXPORT UNTUK LUA FFI ---
 extern "C" {
     __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled) { g_ssaoEnabled = enabled; }
     __attribute__((visibility("default"))) void SetSSAOIntensity(float val) { g_ssaoIntensity = val; }
@@ -398,7 +345,6 @@ extern "C" {
     }
 }
 
-// --- HOOK 1: SEMUA METODE EAGLContext (60Hz & 120Hz ProMotion) ---
 @interface EAGLContext (SSAO_Hook)
 - (void)ssao_runFallbackRenderIfNeeded;
 - (BOOL)ssao_presentRenderbuffer:(NSUInteger)target;
@@ -436,10 +382,9 @@ extern "C" {
 
 @end
 
-// --- HOOK 2: PRE-HUD 3D PASS ---
-typedef void (*glInvalidateFramebuffer_t)(GLenum target, GLsizei numAttachments, const GLenum* attachments);
-static glInvalidateFramebuffer_t orig_glInvalidateFramebuffer = NULL;
-static glInvalidateFramebuffer_t orig_glDiscardFramebufferEXT = NULL;
+typedef void (*PFN_InvalidateFB)(GLenum target, GLsizei numAttachments, const GLenum* attachments);
+static PFN_InvalidateFB orig_glInvalidateFramebuffer = NULL;
+static PFN_InvalidateFB orig_glDiscardFramebufferEXT = NULL;
 
 static void hooked_glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum* attachments) {
     if (!g_renderedThisFrame && g_ssaoEnabled && numAttachments > 0) {
@@ -533,8 +478,8 @@ static void InitSSAOHooks() {
 
     void* symInv = dlsym(RTLD_DEFAULT, "glInvalidateFramebuffer");
     void* symDis = dlsym(RTLD_DEFAULT, "glDiscardFramebufferEXT");
-    if (symInv) orig_glInvalidateFramebuffer = (glInvalidateFramebuffer_t)symInv;
-    if (symDis) orig_glDiscardFramebufferEXT = (glDiscardFramebuffer_t)symDis;
+    if (symInv) orig_glInvalidateFramebuffer = (PFN_InvalidateFB)symInv;
+    if (symDis) orig_glDiscardFramebufferEXT = (PFN_InvalidateFB)symDis;
 
     uint32_t imgCount = _dyld_image_count();
     for (uint32_t i = 0; i < imgCount; i++) {
