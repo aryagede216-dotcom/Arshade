@@ -1,8 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
+#import <OpenGLES/EAGL.h>
+#import <OpenGLES/EAGLDrawable.h>
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
+#import <objc/runtime.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -39,7 +41,7 @@ static int texWidth = 0;
 static int texHeight = 0;
 
 // --- VERTEX SHADER ---
-const char* vsSource = R"(
+static const char* vsSource = R"(
     attribute vec2 a_pos;
     attribute vec2 a_uv;
     varying vec2 v_uv;
@@ -50,7 +52,7 @@ const char* vsSource = R"(
 )";
 
 // --- FRAGMENT SHADER (3D Depth SSAO + Soft Contact Fallback) ---
-const char* fsSource = R"(
+static const char* fsSource = R"(
     precision highp float;
     varying vec2 v_uv;
     uniform sampler2D u_colorTex;
@@ -75,7 +77,6 @@ const char* fsSource = R"(
         vec4 baseColor = texture2D(u_colorTex, v_uv);
         vec2 texel = 1.0 / u_res;
 
-        // 16 titik Poisson Disk untuk ambient halus tanpa pola kotak
         vec2 poisson[16];
         poisson[0]  = vec2(-0.326, -0.406);
         poisson[1]  = vec2(-0.840, -0.074);
@@ -96,7 +97,6 @@ const char* fsSource = R"(
 
         if (u_hasDepth == 1) {
             float rawZ = texture2D(u_depthTex, v_uv).r;
-            // Abaikan skybox jauh
             if (rawZ >= 0.9992) {
                 gl_FragColor = baseColor;
                 return;
@@ -110,7 +110,6 @@ const char* fsSource = R"(
 
             vec3 normal = normalize(vec3((zL - zR), (zD - zU), texel.x * centerZ * 2.5));
 
-            // Radius di layar mengecil secara natural pada objek jauh
             float screenRadius = clamp((u_radius * 28.0) / max(centerZ * 0.14, 1.0), 3.0, 42.0);
             float worldRange = max(0.35, u_radius * 1.35);
 
@@ -136,7 +135,6 @@ const char* fsSource = R"(
             vec3 shaded = baseColor.rgb * (1.0 - occlusion);
             gl_FragColor = vec4(shaded, baseColor.a);
         } else {
-            // Fallback Screen-Space Contact & Cavity AO jika Z-Buffer tidak tersedia
             float centerLuma = getLuma(baseColor.rgb);
 
             float nL = getLuma(texture2D(u_colorTex, v_uv + vec2(-texel.x, 0.0)).rgb);
@@ -308,7 +306,6 @@ static void ExecuteSSAOPass(bool isPreHUD) {
             GLint samples = 0;
             glGetIntegerv(GL_SAMPLES, &samples);
 
-            // 1. Salin Color Buffer layar ke screenTex
             if (samples > 0) {
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFBO);
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, colorResolveFBO);
@@ -320,7 +317,6 @@ static void ExecuteSSAOPass(bool isPreHUD) {
                 glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
             }
 
-            // 2. Cek & salin 3D Depth Buffer jika tersedia di targetFBO
             int hasDepth = 0;
             GLint depthType = 0;
             glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFBO);
@@ -336,7 +332,6 @@ static void ExecuteSSAOPass(bool isPreHUD) {
             }
             g_depthActive = hasDepth;
 
-            // 3. Render hasil SSAO ke targetFBO
             glBindFramebuffer(GL_FRAMEBUFFER, targetFBO);
             glUseProgram(ssaoProgram);
             glUniform1f(glGetUniformLocation(ssaoProgram, "u_intensity"), g_ssaoIntensity);
@@ -404,9 +399,16 @@ extern "C" {
 }
 
 // --- HOOK 1: SEMUA METODE EAGLContext (60Hz & 120Hz ProMotion) ---
+@interface EAGLContext (SSAO_Hook)
+- (void)ssao_runFallbackRenderIfNeeded;
+- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target;
+- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target atTime:(CFTimeInterval)presentationTime;
+- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target afterMinimumDuration:(CFTimeInterval)duration;
+@end
+
 @implementation EAGLContext (SSAO_Hook)
 
-- (void)runFallbackRenderIfNeeded {
+- (void)ssao_runFallbackRenderIfNeeded {
     g_presentFrames++;
     if (!g_renderedThisFrame && g_ssaoEnabled) {
         EAGLContext *prevCtx = [EAGLContext currentContext];
@@ -418,23 +420,23 @@ extern "C" {
 }
 
 - (BOOL)ssao_presentRenderbuffer:(NSUInteger)target {
-    [self runFallbackRenderIfNeeded];
+    [self ssao_runFallbackRenderIfNeeded];
     return [self ssao_presentRenderbuffer:target];
 }
 
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target atTime:(double)presentationTime {
-    [self runFallbackRenderIfNeeded];
+- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target atTime:(CFTimeInterval)presentationTime {
+    [self ssao_runFallbackRenderIfNeeded];
     return [self ssao_presentRenderbuffer:target atTime:presentationTime];
 }
 
-- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target afterMinimumDuration:(double)duration {
-    [self runFallbackRenderIfNeeded];
+- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target afterMinimumDuration:(CFTimeInterval)duration {
+    [self ssao_runFallbackRenderIfNeeded];
     return [self ssao_presentRenderbuffer:target afterMinimumDuration:duration];
 }
 
 @end
 
-// --- HOOK 2: PRE-HUD 3D PASS (glInvalidateFramebuffer / glDiscardFramebufferEXT) ---
+// --- HOOK 2: PRE-HUD 3D PASS ---
 typedef void (*glInvalidateFramebuffer_t)(GLenum target, GLsizei numAttachments, const GLenum* attachments);
 static glInvalidateFramebuffer_t orig_glInvalidateFramebuffer = NULL;
 static glInvalidateFramebuffer_t orig_glDiscardFramebufferEXT = NULL;
