@@ -12,27 +12,28 @@
 #include <string.h>
 #include <stdio.h>
 
-// Variabel Global untuk kontrol dari Lua
-static float g_ssaoIntensity = 1.6f;
-static float g_ssaoRadius = 1.1f;
-static bool g_ssaoEnabled = true;
+// Default OFF saat login (dikontrol via Lua /ssao)
+static float g_ssaoIntensity = 1.45f;
+static float g_ssaoRadius = 1.0f;
+static bool g_ssaoEnabled = false;
 
-// Penghitung Diagnostik
-static volatile int g_eaglFrames = 0;
-static volatile int g_eglFrames = 0;
-static volatile int g_metalFrames = 0;
+// Diagnostik
+static volatile int g_presentFrames = 0;
+static volatile int g_preHudFrames = 0;
 static volatile int g_drawnFrames = 0;
+static volatile int g_depthActive = 0;
+static volatile bool g_renderedThisFrame = false;
 static GLenum g_lastGLError = 0;
 static int g_lastW = 0;
 static int g_lastH = 0;
-static int g_lastSamples = 0;
-static char g_rendererStr[128] = "Belum terdeteksi";
 static char g_debugBuffer[512] = "";
 
 static GLuint ssaoProgram = 0;
 static GLuint quadVBO = 0;
 static GLuint screenTex = 0;
-static GLuint resolveFBO = 0;
+static GLuint depthTex = 0;
+static GLuint colorResolveFBO = 0;
+static GLuint depthResolveFBO = 0;
 static GLuint customFBO = 0;
 static int texWidth = 0;
 static int texHeight = 0;
@@ -48,11 +49,13 @@ const char* vsSource = R"(
     }
 )";
 
-// --- FRAGMENT SHADER (Adaptive Multi-Scale SSAO & Contact Shadow) ---
+// --- FRAGMENT SHADER (3D Depth SSAO + Soft Contact Fallback) ---
 const char* fsSource = R"(
     precision highp float;
     varying vec2 v_uv;
     uniform sampler2D u_colorTex;
+    uniform sampler2D u_depthTex;
+    uniform int u_hasDepth;
     uniform float u_intensity;
     uniform float u_radius;
     uniform vec2 u_res;
@@ -61,30 +64,18 @@ const char* fsSource = R"(
         return dot(c, vec3(0.299, 0.587, 0.114));
     }
 
+    float getLinearDepth(vec2 uv) {
+        float z = texture2D(u_depthTex, uv).r;
+        float n = 0.25;
+        float f = 350.0;
+        return (2.0 * n * f) / (f + n - (z * 2.0 - 1.0) * (f - n));
+    }
+
     void main() {
         vec4 baseColor = texture2D(u_colorTex, v_uv);
-        float centerLuma = getLuma(baseColor.rgb);
         vec2 texel = 1.0 / u_res;
 
-        // 1. Lindungi teks chat, radar, dan angka uang agar tetap tajam
-        float nL = getLuma(texture2D(u_colorTex, v_uv + vec2(-texel.x, 0.0)).rgb);
-        float nR = getLuma(texture2D(u_colorTex, v_uv + vec2( texel.x, 0.0)).rgb);
-        float nD = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, -texel.y)).rgb);
-        float nU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0,  texel.y)).rgb);
-        float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)),
-                              max(abs(nD - centerLuma), abs(nU - centerLuma)));
-        if (sharpEdge > 0.52) {
-            gl_FragColor = baseColor;
-            return;
-        }
-
-        // 2. Lindungi langit atas
-        if (centerLuma > 0.62 && v_uv.y > 0.55) {
-            gl_FragColor = baseColor;
-            return;
-        }
-
-        // 3. 16 titik Poisson Disk untuk ambient occlusion halus tanpa pola kotak
+        // 16 titik Poisson Disk untuk ambient halus tanpa pola kotak
         vec2 poisson[16];
         poisson[0]  = vec2(-0.326, -0.406);
         poisson[1]  = vec2(-0.840, -0.074);
@@ -103,41 +94,81 @@ const char* fsSource = R"(
         poisson[14] = vec2(-0.220, -0.180);
         poisson[15] = vec2( 0.160,  0.210);
 
-        float microAO = 0.0;
-        float macroAO = 0.0;
-        float baseRadius = max(4.0, u_radius * 26.0);
-        // Normalisasi kontras agar terlihat di aspal gelap maupun tembok terang
-        float normFactor = 1.0 / max(centerLuma + 0.12, 0.18);
+        if (u_hasDepth == 1) {
+            float rawZ = texture2D(u_depthTex, v_uv).r;
+            // Abaikan skybox jauh
+            if (rawZ >= 0.9992) {
+                gl_FragColor = baseColor;
+                return;
+            }
 
-        for (int i = 0; i < 16; i++) {
-            float scale = (i >= 12) ? (baseRadius * 0.25) : baseRadius;
-            vec2 sampleUV = clamp(v_uv + poisson[i] * texel * scale, vec2(0.002), vec2(0.998));
-            float sampleLuma = getLuma(texture2D(u_colorTex, sampleUV).rgb);
+            float centerZ = getLinearDepth(v_uv);
+            float zL = getLinearDepth(v_uv - vec2(texel.x, 0.0));
+            float zR = getLinearDepth(v_uv + vec2(texel.x, 0.0));
+            float zD = getLinearDepth(v_uv - vec2(0.0, texel.y));
+            float zU = getLinearDepth(v_uv + vec2(0.0, texel.y));
 
-            float diff = (sampleLuma - centerLuma) * normFactor;
-            if (diff > 0.02) {
-                float w = clamp(diff * 1.4, 0.0, 1.0) * (1.0 - smoothstep(0.65, 1.4, diff));
-                if (i >= 12) {
-                    microAO += w;
-                } else {
-                    macroAO += w;
+            vec3 normal = normalize(vec3((zL - zR), (zD - zU), texel.x * centerZ * 2.5));
+
+            // Radius di layar mengecil secara natural pada objek jauh
+            float screenRadius = clamp((u_radius * 28.0) / max(centerZ * 0.14, 1.0), 3.0, 42.0);
+            float worldRange = max(0.35, u_radius * 1.35);
+
+            float ao = 0.0;
+            for (int i = 0; i < 16; i++) {
+                float ringScale = (i >= 12) ? 0.32 : 1.0;
+                vec2 sampleUV = clamp(v_uv + poisson[i] * texel * screenRadius * ringScale, vec2(0.002), vec2(0.998));
+                float sampleZ = getLinearDepth(sampleUV);
+
+                float depthDiff = centerZ - sampleZ;
+                if (depthDiff > 0.015 && depthDiff < worldRange) {
+                    vec3 dir = normalize(vec3(poisson[i] * ringScale, depthDiff * 1.5));
+                    float facing = max(0.0, dot(normal, dir));
+                    float rangeCheck = 1.0 - smoothstep(worldRange * 0.45, worldRange, depthDiff);
+                    ao += (0.45 + 0.55 * facing) * rangeCheck;
                 }
             }
+
+            ao = (ao / 16.0) * u_intensity * 1.85;
+            float distFade = 1.0 - smoothstep(65.0, 160.0, centerZ);
+            float occlusion = clamp(ao * distFade, 0.0, 0.82);
+
+            vec3 shaded = baseColor.rgb * (1.0 - occlusion);
+            gl_FragColor = vec4(shaded, baseColor.a);
+        } else {
+            // Fallback Screen-Space Contact & Cavity AO jika Z-Buffer tidak tersedia
+            float centerLuma = getLuma(baseColor.rgb);
+
+            float nL = getLuma(texture2D(u_colorTex, v_uv + vec2(-texel.x, 0.0)).rgb);
+            float nR = getLuma(texture2D(u_colorTex, v_uv + vec2( texel.x, 0.0)).rgb);
+            float nD = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, -texel.y)).rgb);
+            float nU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0,  texel.y)).rgb);
+            float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)),
+                                  max(abs(nD - centerLuma), abs(nU - centerLuma)));
+            if (sharpEdge > 0.52 || (centerLuma > 0.62 && v_uv.y > 0.55)) {
+                gl_FragColor = baseColor;
+                return;
+            }
+
+            float ao = 0.0;
+            float baseRadius = max(5.0, u_radius * 28.0);
+            float normFactor = 1.0 / max(centerLuma + 0.12, 0.18);
+
+            for (int i = 0; i < 16; i++) {
+                float scale = (i >= 12) ? (baseRadius * 0.28) : baseRadius;
+                vec2 sampleUV = clamp(v_uv + poisson[i] * texel * scale, vec2(0.002), vec2(0.998));
+                float sampleLuma = getLuma(texture2D(u_colorTex, sampleUV).rgb);
+                float diff = (sampleLuma - centerLuma) * normFactor;
+                if (diff > 0.02) {
+                    ao += clamp(diff * 1.45, 0.0, 1.0) * (1.0 - smoothstep(0.65, 1.45, diff));
+                }
+            }
+
+            ao = (ao / 16.0) * u_intensity * 1.35;
+            float horizonFade = 1.0 - smoothstep(0.45, 0.88, v_uv.y);
+            float occlusion = clamp(ao * mix(0.4, 1.0, horizonFade), 0.0, 0.78);
+            gl_FragColor = vec4(baseColor.rgb * (1.0 - occlusion), baseColor.a);
         }
-
-        microAO /= 4.0;
-        macroAO /= 12.0;
-
-        float totalAO = (microAO * 0.45 + macroAO * 0.80) * u_intensity;
-        float horizonFade = 1.0 - smoothstep(0.45, 0.88, v_uv.y);
-        totalAO *= mix(0.4, 1.0, horizonFade);
-
-        float occlusion = clamp(totalAO, 0.0, 0.80);
-        vec3 shaded = baseColor.rgb * (1.0 - occlusion);
-        // Sedikit rona bayangan dingin (ambient sky occlusion)
-        shaded = mix(shaded, shaded * vec3(0.92, 0.95, 1.03), occlusion * 0.45);
-
-        gl_FragColor = vec4(shaded, baseColor.a);
     }
 )";
 
@@ -156,9 +187,6 @@ static GLuint CompileShader(GLenum type, const char* src) {
 
 static bool SetupGraphics(int w, int h) {
     if (ssaoProgram == 0) {
-        const GLubyte* r = glGetString(GL_RENDERER);
-        if (r) snprintf(g_rendererStr, sizeof(g_rendererStr), "%s", (const char*)r);
-
         GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSource);
         GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSource);
         if (!vs || !fs) return false;
@@ -189,7 +217,8 @@ static bool SetupGraphics(int w, int h) {
         glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
     }
 
-    if (resolveFBO == 0) glGenFramebuffers(1, &resolveFBO);
+    if (colorResolveFBO == 0) glGenFramebuffers(1, &colorResolveFBO);
+    if (depthResolveFBO == 0) glGenFramebuffers(1, &depthResolveFBO);
     if (customFBO == 0) glGenFramebuffers(1, &customFBO);
 
     if (texWidth != w || texHeight != h) {
@@ -205,13 +234,25 @@ static bool SetupGraphics(int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-        glBindFramebuffer(GL_FRAMEBUFFER, resolveFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, colorResolveFBO);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, screenTex, 0);
+
+        if (depthTex) glDeleteTextures(1, &depthTex);
+        glGenTextures(1, &depthTex);
+        glBindTexture(GL_TEXTURE_2D, depthTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, depthResolveFBO);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTex, 0);
     }
     return true;
 }
 
-static void RenderSSAOPass(bool isEGL) {
+static void ExecuteSSAOPass(bool isPreHUD) {
     if (!g_ssaoEnabled) return;
 
     GLint prevDrawFBO = 0, prevReadFBO = 0, currentRB = 0;
@@ -229,7 +270,7 @@ static void RenderSSAOPass(bool isEGL) {
 
     GLint w = prevViewport[2];
     GLint h = prevViewport[3];
-    if (!isEGL && currentRB != 0) {
+    if (!isPreHUD && currentRB != 0) {
         GLint rw = 0, rh = 0;
         glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &rw);
         glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &rh);
@@ -253,8 +294,8 @@ static void RenderSSAOPass(bool isEGL) {
     glViewport(0, 0, w, h);
 
     if (SetupGraphics(w, h)) {
-        GLuint targetFBO = isEGL ? (GLuint)prevDrawFBO : (GLuint)prevDrawFBO;
-        if (!isEGL && currentRB != 0) {
+        GLuint targetFBO = (GLuint)prevDrawFBO;
+        if (!isPreHUD && currentRB != 0) {
             glBindFramebuffer(GL_FRAMEBUFFER, customFBO);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, currentRB);
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
@@ -262,53 +303,77 @@ static void RenderSSAOPass(bool isEGL) {
             }
         }
 
-        glBindFramebuffer(GL_FRAMEBUFFER, targetFBO);
-        GLint samples = 0;
-        glGetIntegerv(GL_SAMPLES, &samples);
-        g_lastSamples = samples;
+        if (targetFBO != 0) {
+            glBindFramebuffer(GL_FRAMEBUFFER, targetFBO);
+            GLint samples = 0;
+            glGetIntegerv(GL_SAMPLES, &samples);
 
-        // Salin layar ke screenTex (otomatis tangani MSAA jika samples > 0)
-        if (samples > 0) {
+            // 1. Salin Color Buffer layar ke screenTex
+            if (samples > 0) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFBO);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, colorResolveFBO);
+                glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            } else {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFBO);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, screenTex);
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+            }
+
+            // 2. Cek & salin 3D Depth Buffer jika tersedia di targetFBO
+            int hasDepth = 0;
+            GLint depthType = 0;
             glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFBO);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolveFBO);
-            glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        } else {
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFBO);
+            glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                                  GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &depthType);
+            if (depthType != GL_NONE) {
+                while (glGetError() != GL_NO_ERROR) {}
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depthResolveFBO);
+                glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+                if (glGetError() == GL_NO_ERROR) {
+                    hasDepth = 1;
+                }
+            }
+            g_depthActive = hasDepth;
+
+            // 3. Render hasil SSAO ke targetFBO
+            glBindFramebuffer(GL_FRAMEBUFFER, targetFBO);
+            glUseProgram(ssaoProgram);
+            glUniform1f(glGetUniformLocation(ssaoProgram, "u_intensity"), g_ssaoIntensity);
+            glUniform1f(glGetUniformLocation(ssaoProgram, "u_radius"), g_ssaoRadius);
+            glUniform2f(glGetUniformLocation(ssaoProgram, "u_res"), (float)w, (float)h);
+            glUniform1i(glGetUniformLocation(ssaoProgram, "u_hasDepth"), hasDepth);
+
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, screenTex);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+            glUniform1i(glGetUniformLocation(ssaoProgram, "u_colorTex"), 0);
+
+            if (hasDepth) {
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, depthTex);
+                glUniform1i(glGetUniformLocation(ssaoProgram, "u_depthTex"), 1);
+            }
+
+            glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
+            GLint posLoc = glGetAttribLocation(ssaoProgram, "a_pos");
+            GLint uvLoc  = glGetAttribLocation(ssaoProgram, "a_uv");
+            glEnableVertexAttribArray(posLoc);
+            glEnableVertexAttribArray(uvLoc);
+            glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)0);
+            glVertexAttribPointer(uvLoc,  2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)(2 * sizeof(GLfloat)));
+
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            g_drawnFrames++;
+            g_renderedThisFrame = true;
+
+            glDisableVertexAttribArray(posLoc);
+            glDisableVertexAttribArray(uvLoc);
         }
-
-        // Gambar hasil SSAO kembali ke targetFBO
-        glBindFramebuffer(GL_FRAMEBUFFER, targetFBO);
-        glUseProgram(ssaoProgram);
-        glUniform1f(glGetUniformLocation(ssaoProgram, "u_intensity"), g_ssaoIntensity);
-        glUniform1f(glGetUniformLocation(ssaoProgram, "u_radius"), g_ssaoRadius);
-        glUniform2f(glGetUniformLocation(ssaoProgram, "u_res"), (float)w, (float)h);
-        glUniform1i(glGetUniformLocation(ssaoProgram, "u_colorTex"), 0);
-
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, screenTex);
-
-        glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-        GLint posLoc = glGetAttribLocation(ssaoProgram, "a_pos");
-        GLint uvLoc  = glGetAttribLocation(ssaoProgram, "a_uv");
-        glEnableVertexAttribArray(posLoc);
-        glEnableVertexAttribArray(uvLoc);
-        glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)0);
-        glVertexAttribPointer(uvLoc,  2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)(2 * sizeof(GLfloat)));
-
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-        g_drawnFrames++;
-
-        glDisableVertexAttribArray(posLoc);
-        glDisableVertexAttribArray(uvLoc);
     }
 
     GLenum err = glGetError();
     if (err != GL_NO_ERROR) g_lastGLError = err;
 
-    // Kembalikan state OpenGL
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFBO);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFBO);
     glBindVertexArray(prevVAO);
@@ -331,36 +396,63 @@ extern "C" {
     __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_ssaoRadius = val; }
     __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer),
-                 "EAGL:%d | EGL:%d | Metal:%d | Draw:%d | %dx%d MSAA:%d | Err:0x%X | GPU:%s",
-                 g_eaglFrames, g_eglFrames, g_metalFrames, g_drawnFrames,
-                 g_lastW, g_lastH, g_lastSamples, g_lastGLError, g_rendererStr);
+                 "Present:%d | PreHUD:%d | Draw:%d | ZDepth:%d | %dx%d | Err:0x%X",
+                 g_presentFrames, g_preHudFrames, g_drawnFrames, g_depthActive,
+                 g_lastW, g_lastH, g_lastGLError);
         return g_debugBuffer;
     }
 }
 
-// --- HOOK 1: EAGLContext (OpenGL ES Native iOS) ---
+// --- HOOK 1: SEMUA METODE EAGLContext (60Hz & 120Hz ProMotion) ---
 @implementation EAGLContext (SSAO_Hook)
+
+- (void)runFallbackRenderIfNeeded {
+    g_presentFrames++;
+    if (!g_renderedThisFrame && g_ssaoEnabled) {
+        EAGLContext *prevCtx = [EAGLContext currentContext];
+        if (prevCtx != self) [EAGLContext setCurrentContext:self];
+        ExecuteSSAOPass(false);
+        if (prevCtx != self) [EAGLContext setCurrentContext:prevCtx];
+    }
+    g_renderedThisFrame = false;
+}
+
 - (BOOL)ssao_presentRenderbuffer:(NSUInteger)target {
-    g_eaglFrames++;
-    EAGLContext *prevCtx = [EAGLContext currentContext];
-    if (prevCtx != self) [EAGLContext setCurrentContext:self];
-    RenderSSAOPass(false);
-    if (prevCtx != self) [EAGLContext setCurrentContext:prevCtx];
+    [self runFallbackRenderIfNeeded];
     return [self ssao_presentRenderbuffer:target];
 }
+
+- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target atTime:(double)presentationTime {
+    [self runFallbackRenderIfNeeded];
+    return [self ssao_presentRenderbuffer:target atTime:presentationTime];
+}
+
+- (BOOL)ssao_presentRenderbuffer:(NSUInteger)target afterMinimumDuration:(double)duration {
+    [self runFallbackRenderIfNeeded];
+    return [self ssao_presentRenderbuffer:target afterMinimumDuration:duration];
+}
+
 @end
 
-// --- HOOK 2: ANGLE / EGL (eglSwapBuffers pada Metal Backend) ---
-typedef unsigned int (*eglSwapBuffers_t)(void* dpy, void* surface);
-static eglSwapBuffers_t orig_eglSwapBuffers = NULL;
+// --- HOOK 2: PRE-HUD 3D PASS (glInvalidateFramebuffer / glDiscardFramebufferEXT) ---
+typedef void (*glInvalidateFramebuffer_t)(GLenum target, GLsizei numAttachments, const GLenum* attachments);
+static glInvalidateFramebuffer_t orig_glInvalidateFramebuffer = NULL;
+static glInvalidateFramebuffer_t orig_glDiscardFramebufferEXT = NULL;
 
-static unsigned int hooked_eglSwapBuffers(void* dpy, void* surface) {
-    g_eglFrames++;
-    RenderSSAOPass(true);
-    if (orig_eglSwapBuffers) {
-        return orig_eglSwapBuffers(dpy, surface);
+static void hooked_glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum* attachments) {
+    if (!g_renderedThisFrame && g_ssaoEnabled && numAttachments > 0) {
+        g_preHudFrames++;
+        ExecuteSSAOPass(true);
     }
-    return 1;
+    if (orig_glInvalidateFramebuffer) orig_glInvalidateFramebuffer(target, numAttachments, attachments);
+}
+
+static void hooked_glDiscardFramebufferEXT(GLenum target, GLsizei numAttachments, const GLenum* attachments) {
+    if (!g_renderedThisFrame && g_ssaoEnabled && numAttachments > 0) {
+        g_preHudFrames++;
+        ExecuteSSAOPass(true);
+    }
+    if (orig_glDiscardFramebufferEXT) orig_glDiscardFramebufferEXT(target, numAttachments, attachments);
 }
 
 static void RebindSymbolInImage(const struct mach_header* mh, intptr_t slide, const char* symbolName, void* replacement) {
@@ -422,41 +514,33 @@ static void RebindSymbolInImage(const struct mach_header* mh, intptr_t slide, co
     }
 }
 
+static void SwizzleEAGL(Class cls, SEL origSel, SEL swizSel) {
+    Method m1 = class_getInstanceMethod(cls, origSel);
+    Method m2 = class_getInstanceMethod(cls, swizSel);
+    if (m1 && m2) method_exchangeImplementations(m1, m2);
+}
+
 __attribute__((constructor))
 static void InitSSAOHooks() {
-    // 1. Swizzle EAGLContext
     Class eaglCls = objc_getClass("EAGLContext");
     if (eaglCls) {
-        Method m1 = class_getInstanceMethod(eaglCls, @selector(presentRenderbuffer:));
-        Method m2 = class_getInstanceMethod(eaglCls, @selector(ssao_presentRenderbuffer:));
-        if (m1 && m2) method_exchangeImplementations(m1, m2);
+        SwizzleEAGL(eaglCls, @selector(presentRenderbuffer:), @selector(ssao_presentRenderbuffer:));
+        SwizzleEAGL(eaglCls, @selector(presentRenderbuffer:atTime:), @selector(ssao_presentRenderbuffer:atTime:));
+        SwizzleEAGL(eaglCls, @selector(presentRenderbuffer:afterMinimumDuration:), @selector(ssao_presentRenderbuffer:afterMinimumDuration:));
     }
 
-    // 2. Deteksi pasif CAMetalLayer (untuk cek apakah game memakai Metal)
-    Class metalCls = objc_getClass("CAMetalLayer");
-    if (metalCls) {
-        SEL sel = @selector(nextDrawable);
-        Method origM = class_getInstanceMethod(metalCls, sel);
-        if (origM) {
-            IMP origIMP = method_getImplementation(origM);
-            IMP newIMP = imp_implementationWithBlock(^id(id self) {
-                g_metalFrames++;
-                return ((id (*)(id, SEL))origIMP)(self, sel);
-            });
-            method_setImplementation(origM, newIMP);
-        }
-    }
+    void* symInv = dlsym(RTLD_DEFAULT, "glInvalidateFramebuffer");
+    void* symDis = dlsym(RTLD_DEFAULT, "glDiscardFramebufferEXT");
+    if (symInv) orig_glInvalidateFramebuffer = (glInvalidateFramebuffer_t)symInv;
+    if (symDis) orig_glDiscardFramebufferEXT = (glDiscardFramebuffer_t)symDis;
 
-    // 3. Hook eglSwapBuffers (jika game berjalan lewat ANGLE / libEGL)
-    void* sym = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
-    if (sym) {
-        orig_eglSwapBuffers = (eglSwapBuffers_t)sym;
-        uint32_t imgCount = _dyld_image_count();
-        for (uint32_t i = 0; i < imgCount; i++) {
-            const char* imgName = _dyld_get_image_name(i);
-            if (imgName && strstr(imgName, "SSAO_Mod") != NULL) continue;
-            RebindSymbolInImage(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
-                                "eglSwapBuffers", (void*)hooked_eglSwapBuffers);
-        }
+    uint32_t imgCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imgCount; i++) {
+        const char* imgName = _dyld_get_image_name(i);
+        if (imgName && strstr(imgName, "SSAO_Mod") != NULL) continue;
+        const struct mach_header* mh = _dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        if (symInv) RebindSymbolInImage(mh, slide, "glInvalidateFramebuffer", (void*)hooked_glInvalidateFramebuffer);
+        if (symDis) RebindSymbolInImage(mh, slide, "glDiscardFramebufferEXT", (void*)hooked_glDiscardFramebufferEXT);
     }
 }
