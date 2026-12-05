@@ -6,18 +6,13 @@
 #import <OpenGLES/ES3/gl.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
-#include <time.h>
 #include <stdio.h>
 
 static bool g_shaderEnabled = false;
-static float g_aoIntensity = 1.25f;
-static float g_aoRadius = 1.00f;
-static float g_fxaaIntensity = 1.00f;
-static float g_bloomIntensity = 0.30f;
-static float g_gradingIntensity = 0.75f;
-static float g_roadGloss = 0.45f;
-static float g_blurIntensity = 0.25f;
-static float g_cloudIntensity = 0.65f;
+static float g_aoIntensity = 1.35f;
+static float g_aoRadius = 1.10f;
+static float g_bloomIntensity = 0.35f;
+static float g_gradingIntensity = 0.85f;
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -29,16 +24,12 @@ static char g_debugBuffer[512] = "";
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
-    float fxaaIntensity;
     float bloomIntensity;
     float gradingIntensity;
-    float roadGloss;
-    float blurIntensity;
-    float cloudIntensity;
-    float time;
     float resX;
     float resY;
     float pad0;
+    float pad1;
 };
 
 static id<MTLDevice> g_mtlDevice = nil;
@@ -56,16 +47,12 @@ static NSString* const kMetalShaderSource =
     @"struct Uniforms {\n"
     @"    float aoIntensity;\n"
     @"    float aoRadius;\n"
-    @"    float fxaaIntensity;\n"
     @"    float bloomIntensity;\n"
     @"    float gradingIntensity;\n"
-    @"    float roadGloss;\n"
-    @"    float blurIntensity;\n"
-    @"    float cloudIntensity;\n"
-    @"    float time;\n"
     @"    float resX;\n"
     @"    float resY;\n"
     @"    float pad0;\n"
+    @"    float pad1;\n"
     @"};\n"
     @"struct VertexOut {\n"
     @"    float4 position [[position]];\n"
@@ -83,33 +70,7 @@ static NSString* const kMetalShaderSource =
     @"inline float ignNoise(float2 pos) {\n"
     @"    return fract(52.9829189 * fract(dot(pos, float2(0.06711056, 0.00583715))));\n"
     @"}\n"
-    @"inline float hash12(float2 p) {\n"
-    @"    float3 p3 = fract(float3(p.xyx) * 0.1031);\n"
-    @"    p3 += dot(p3, p3.yzx + 33.33);\n"
-    @"    return fract((p3.x + p3.y) * p3.z);\n"
-    @"}\n"
-    @"inline float valueNoise(float2 p) {\n"
-    @"    float2 i = floor(p);\n"
-    @"    float2 f = fract(p);\n"
-    @"    float2 u = f * f * (3.0 - 2.0 * f);\n"
-    @"    float a = hash12(i);\n"
-    @"    float b = hash12(i + float2(1.0, 0.0));\n"
-    @"    float c = hash12(i + float2(0.0, 1.0));\n"
-    @"    float d = hash12(i + float2(1.0, 1.0));\n"
-    @"    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);\n"
-    @"}\n"
-    @"inline float fbmClouds(float2 p) {\n"
-    @"    float v = 0.0;\n"
-    @"    float amp = 0.5;\n"
-    @"    float2 shift = float2(100.0, 100.0);\n"
-    @"    for (int i = 0; i < 3; i++) {\n"
-    @"        v += amp * valueNoise(p);\n"
-    @"        p = p * 2.02 + shift;\n"
-    @"        amp *= 0.5;\n"
-    @"    }\n"
-    @"    return v;\n"
-    @"}\n"
-    // --- PASS 1: AO ---
+    // --- PASS 1: MXAO ---
     @"fragment float4 fs_ao_pass(VertexOut in [[stage_in]],\n"
     @"                           texture2d<float> colorTex [[texture(0)]],\n"
     @"                           constant Uniforms& u [[buffer(0)]]) {\n"
@@ -152,11 +113,11 @@ static NSString* const kMetalShaderSource =
     @"        }\n"
     @"    }\n"
     @"    totalAO = (totalAO / 12.0) * u.aoIntensity * 1.2;\n"
-    @"    float horizonFade = smoothstep(0.15, 0.50, uv.y);\n"
+    @"    float horizonFade = smoothstep(0.12, 0.48, uv.y);\n"
     @"    float occlusion = clamp(totalAO * horizonFade, 0.0, 0.75);\n"
     @"    return float4(occlusion, centerLuma, isHUD, 1.0);\n"
     @"}\n"
-    // --- PASS 2: COMPOSITE (INDEPENDENT PROCEDURAL CLOUDS) ---
+    // --- PASS 2: COMPOSITE (MXAO + BLOOM + GRADING ONLY) ---
     @"fragment float4 fs_composite_pass(VertexOut in [[stage_in]],\n"
     @"                                  texture2d<float> colorTex [[texture(0)]],\n"
     @"                                  texture2d<float> aoTex [[texture(1)]],\n"
@@ -168,86 +129,23 @@ static NSString* const kMetalShaderSource =
     @"    float3 col = base.rgb;\n"
     @"    float4 aoCenterData = aoTex.sample(s, uv);\n"
     @"    bool isHUD = (aoCenterData.b > 0.35);\n"
-    // 1. INDEPENDENT PROCEDURAL CLOUDS (Selalu muncul di area langit atas tanpa objek GTA)
-    @"    if (!isHUD && u.cloudIntensity > 0.01 && uv.y < 0.48) {\n"
-    @"        float horizonMask = 1.0 - smoothstep(0.25, 0.48, uv.y);\n"
-    @"        float2 cloudUV = uv * float2(2.0, 1.2) + float2(u.time * 0.02, u.time * 0.008);\n"
-    @"        float n1 = fbmClouds(cloudUV);\n"
-    @"        float n2 = fbmClouds(cloudUV * 2.2 - float2(u.time * 0.01, 0.0));\n"
-    @"        float density = smoothstep(0.42, 0.78, n1 * 0.65 + n2 * 0.35);\n"
-    @"        float3 cloudColor = mix(float3(0.68, 0.75, 0.85), float3(0.98, 0.99, 1.0), n2);\n"
-    @"        float cloudAlpha = density * horizonMask * u.cloudIntensity * 0.85;\n"
-    @"        col = mix(col, cloudColor, cloudAlpha);\n"
-    @"    }\n"
-    // 2. FXAA
-    @"    if (!isHUD && u.fxaaIntensity > 0.01) {\n"
-    @"        float3 rgbNW = colorTex.sample(s, uv + float2(-texel.x, -texel.y)).rgb;\n"
-    @"        float3 rgbNE = colorTex.sample(s, uv + float2( texel.x, -texel.y)).rgb;\n"
-    @"        float3 rgbSW = colorTex.sample(s, uv + float2(-texel.x,  texel.y)).rgb;\n"
-    @"        float3 rgbSE = colorTex.sample(s, uv + float2( texel.x,  texel.y)).rgb;\n"
-    @"        float lumaNW = getLuma(rgbNW);\n"
-    @"        float lumaNE = getLuma(rgbNE);\n"
-    @"        float lumaSW = getLuma(rgbSW);\n"
-    @"        float lumaSE = getLuma(rgbSE);\n"
-    @"        float lumaM  = getLuma(col);\n"
-    @"        float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));\n"
-    @"        float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));\n"
-    @"        float lumaRange = lumaMax - lumaMin;\n"
-    @"        if (lumaRange > max(0.04, lumaMax * 0.12) && lumaRange < 0.65) {\n"
-    @"            float2 dir;\n"
-    @"            dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));\n"
-    @"            dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));\n"
-    @"            float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);\n"
-    @"            float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);\n"
-    @"            dir = clamp(dir * rcpDirMin, float2(-6.0), float2(6.0)) * texel;\n"
-    @"            float3 rgbA = 0.5 * (\n"
-    @"                colorTex.sample(s, clamp(uv + dir * (1.0 / 3.0 - 0.5), float2(0.001), float2(0.999))).rgb +\n"
-    @"                colorTex.sample(s, clamp(uv + dir * (2.0 / 3.0 - 0.5), float2(0.001), float2(0.999))).rgb);\n"
-    @"            float3 rgbB = rgbA * 0.5 + 0.25 * (\n"
-    @"                colorTex.sample(s, clamp(uv + dir * -0.5, float2(0.001), float2(0.999))).rgb +\n"
-    @"                colorTex.sample(s, clamp(uv + dir *  0.5, float2(0.001), float2(0.999))).rgb);\n"
-    @"            float lumaB = getLuma(rgbB);\n"
-    @"            float3 fxaaCol = ((lumaB < lumaMin) || (lumaB > lumaMax)) ? rgbA : rgbB;\n"
-    @"            col = mix(col, fxaaCol, clamp(u.fxaaIntensity, 0.0, 1.0));\n"
-    @"        }\n"
-    @"    }\n"
-    // 3. TILT-SHIFT BLUR
-    @"    if (!isHUD && u.blurIntensity > 0.01) {\n"
-    @"        float distFromCenter = abs(uv.y - 0.52);\n"
-    @"        float blurMask = smoothstep(0.22, 0.48, distFromCenter);\n"
-    @"        if (blurMask > 0.01) {\n"
-    @"            float2 bUV = clamp(uv + float2(0.0, texel.y * blurMask * u.blurIntensity * 4.0), float2(0.002), float2(0.998));\n"
-    @"            float3 blurred = colorTex.sample(s, bUV).rgb;\n"
-    @"            col = mix(col, blurred, blurMask * u.blurIntensity * 0.45);\n"
-    @"        }\n"
-    @"    }\n"
-    // 4. JALAN MENGKILAT
-    @"    if (!isHUD && u.roadGloss > 0.01 && uv.y > 0.56) {\n"
-    @"        float lumaRoad = getLuma(col);\n"
-    @"        if (lumaRoad < 0.35) {\n"
-    @"            float2 rUV = clamp(uv - float2(0.0, 0.035), float2(0.002), float2(0.998));\n"
-    @"            float3 reflection = colorTex.sample(s, rUV).rgb;\n"
-    @"            float roadMask = smoothstep(0.56, 0.75, uv.y) * (1.0 - smoothstep(0.20, 0.35, lumaRoad));\n"
-    @"            col = mix(col, reflection + float3(0.08), roadMask * u.roadGloss * 0.45);\n"
-    @"        }\n"
-    @"    }\n"
-    // 5. MXAO
+    // 1. MXAO AMBIENT SHADOW
     @"    if (!isHUD && u.aoIntensity > 0.01) {\n"
     @"        float smoothAO = aoCenterData.r;\n"
     @"        col *= (1.0 - smoothAO);\n"
     @"    }\n"
-    // 6. BLOOM
+    // 2. BLOOM
     @"    if (!isHUD && u.bloomIntensity > 0.01) {\n"
     @"        float3 bSample = colorTex.sample(s, clamp(uv + texel * 4.0, float2(0.002), float2(0.998))).rgb;\n"
     @"        float bLuma = getLuma(bSample);\n"
     @"        if (bLuma > 0.65) {\n"
-    @"            col += bSample * u.bloomIntensity * 0.35;\n"
+    @"            col += bSample * u.bloomIntensity * 0.40;\n"
     @"        }\n"
     @"    }\n"
-    // 7. COLOR GRADING
+    // 3. COLOR GRADING
     @"    if (!isHUD && u.gradingIntensity > 0.01) {\n"
     @"        float3 graded = clamp((col - 0.5) * (1.0 + 0.2 * u.gradingIntensity) + 0.5, 0.0, 1.0);\n"
-    @"        col = mix(col, graded, u.gradingIntensity * 0.75);\n"
+    @"        col = mix(col, graded, u.gradingIntensity * 0.80);\n"
     @"    }\n"
     @"    return float4(clamp(col, 0.0, 1.0), base.a);\n"
     @"}\n";
@@ -327,22 +225,15 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                sourceSize:MTLSizeMake(w,h,1) toTexture:g_mtlCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
     [blit endEncoding];
 
-    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    float timeSec = (float)((nowNs % 3600000000000ULL) / 1000000000.0);
-
     ShaderUniforms u;
     u.aoIntensity = g_aoIntensity;
     u.aoRadius = g_aoRadius;
-    u.fxaaIntensity = g_fxaaIntensity;
     u.bloomIntensity = g_bloomIntensity;
     u.gradingIntensity = g_gradingIntensity;
-    u.roadGloss = g_roadGloss;
-    u.blurIntensity = g_blurIntensity;
-    u.cloudIntensity = g_cloudIntensity;
-    u.time = timeSec;
     u.resX = (float)w;
     u.resY = (float)h;
     u.pad0 = 0.0f;
+    u.pad1 = 0.0f;
 
     MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
     aoRPD.colorAttachments[0].texture = g_mtlAOTex;
@@ -370,19 +261,15 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc endEncoding];
 
     g_drawnFrames++;
-    snprintf(g_statusStr, sizeof(g_statusStr), "Metal v8.3 OK");
+    snprintf(g_statusStr, sizeof(g_statusStr), "Metal v8.4 Clean");
 }
 
 extern "C" {
     __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled) { g_shaderEnabled = enabled; }
     __attribute__((visibility("default"))) void SetSSAOIntensity(float val) { g_aoIntensity = val; }
     __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_aoRadius = val; }
-    __attribute__((visibility("default"))) void SetFXAAIntensity(float val) { g_fxaaIntensity = val; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float val) { g_bloomIntensity = val; }
     __attribute__((visibility("default"))) void SetGradingIntensity(float val) { g_gradingIntensity = val; }
-    __attribute__((visibility("default"))) void SetRoadGloss(float val) { g_roadGloss = val; }
-    __attribute__((visibility("default"))) void SetBlurIntensity(float val) { g_blurIntensity = val; }
-    __attribute__((visibility("default"))) void SetCloudIntensity(float val) { g_cloudIntensity = val; }
     __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer), "Metal:%d | Draw:%d | %dx%d | %s", g_metalFrames, g_drawnFrames, g_lastW, g_lastH, g_statusStr);
         return g_debugBuffer;
