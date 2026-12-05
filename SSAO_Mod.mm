@@ -10,15 +10,15 @@
 // State & Uniforms
 // ============================================================================
 static bool  g_shaderEnabled      = false;
-static float g_aoIntensity        = 1.25f;
-static float g_aoRadius           = 1.00f;
-static float g_bloomIntensity     = 0.45f;
-static float g_gradingIntensity   = 0.70f;
-static float g_saturation         = 1.10f;
-static float g_vignette           = 0.25f;
-static float g_sharpness          = 0.30f;
-static float g_tonemap            = 0.35f;
-static float g_motionBlur         = 0.45f;
+static float g_aoIntensity        = 1.15f;
+static float g_aoRadius           = 0.85f;
+static float g_bloomIntensity     = 0.35f;
+static float g_gradingIntensity   = 0.65f;
+static float g_saturation         = 1.08f;
+static float g_vignette           = 0.22f;
+static float g_sharpness          = 0.25f;
+static float g_tonemap            = 0.30f;
+static float g_motionBlur         = 0.40f;
 static float g_velX               = 0.0f;
 static float g_velY               = 0.0f;
 static float g_speedFactor        = 0.0f;
@@ -27,10 +27,11 @@ static float g_colormodIntensity  = 0.65f;
 static float g_colormodVibrance   = 0.35f;
 static float g_colormodTemp       = 0.10f;
 static float g_dofIntensity       = 0.00f;
-static float g_dofFocus           = 0.04f;
+static float g_dofFocus           = 0.08f;
 static float g_fogIntensity       = 0.00f;
-static float g_fogDensity         = 0.35f;
+static float g_fogDensity         = 0.25f;
 static bool  g_depthDebug         = false;
+static bool  g_depthFlipY         = true; // Default true untuk MetalANGLE iOS
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -40,7 +41,7 @@ static bool g_depthActive = false;
 static char g_statusStr[64]    = "Siap";
 static char g_debugBuffer[512] = "";
 
-// 24 float = 96 byte (16-byte aligned untuk Metal constant buffer)
+// 28 float = 112 byte (16-byte aligned untuk Metal constant buffer)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -66,6 +67,10 @@ struct ShaderUniforms {
     float fogDensity;
     float hasDepth;
     float depthDebug;
+    float depthFlipY;
+    float _pad1;
+    float _pad2;
+    float _pad3;
 };
 
 static id<MTLDevice>              g_mtlDevice       = nil;
@@ -89,7 +94,7 @@ static NSUInteger                 g_frameMaxDepthArea = 0;
 
 static inline bool IsDepthPixelFormat(MTLPixelFormat fmt) {
     switch ((NSUInteger)fmt) {
-        case 250: // MTLPixelFormatDepth16Unorm (iOS 13+)
+        case 250: // MTLPixelFormatDepth16Unorm
         case MTLPixelFormatDepth32Float:
         case MTLPixelFormatDepth32Float_Stencil8:
             return true;
@@ -130,6 +135,10 @@ struct Uniforms {
     float fogDensity;
     float hasDepth;
     float depthDebug;
+    float depthFlipY;
+    float _pad1;
+    float _pad2;
+    float _pad3;
 };
 
 struct VertexOut {
@@ -158,16 +167,22 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
+inline float2 getDepthUV(float2 uv, float flipY) {
+    return (flipY > 0.5) ? float2(uv.x, 1.0 - uv.y) : uv;
+}
+
+// Konversi Z-buffer GTA SA (Near ~0.9m, Far ~1000m) ke jarak linear [0..1]
 inline float linearizeDepth(float d) {
-    const float zNear = 0.35;
-    const float zFar  = 600.0;
+    const float zNear = 0.90;
+    const float zFar  = 1000.0;
     float zEye = (zNear * zFar) / max(zFar - d * (zFar - zNear), 0.001);
     return saturate((zEye - zNear) / (zFar - zNear));
 }
 
+// Rekonstruksi posisi 3D view-space (meter)
 inline float3 getViewPos(float2 uv, float zLin) {
     float2 ndc = uv * 2.0 - 1.0;
-    float zMeters = zLin * 600.0 + 0.35;
+    float zMeters = zLin * 1000.0 + 0.90;
     return float3(ndc.x * zMeters * 0.85, ndc.y * zMeters * 0.52, zMeters);
 }
 
@@ -244,7 +259,8 @@ inline half3 applyColorMod(half3 col, float intensity, float vibrance, float tem
     return saturate(res);
 }
 
-// PASS 1: True 3D SSAO + HUD Mask
+// PASS 1: True 3D SSAO (Normal menghadap kamera + Depth Discontinuity Guard)
+// Output: R = Occlusion, G = LinearDepth01, B = Unused
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           depth2d<float> depthTex [[texture(1)]],
@@ -253,43 +269,36 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     constexpr sampler ds(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
 
     float2 uv = in.uv;
-    half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
 
-    half nL = getLuma(colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
-    half nR = getLuma(colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb);
-    half nD = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
-    half nU = getLuma(colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    half sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)),
-                         max(abs(nD - centerLuma), abs(nU - centerLuma)));
-    half isHUD = (sharpEdge > 0.50h) ? 1.0h : 0.0h;
-
     if (u.hasDepth > 0.5) {
-        float rawD = depthTex.sample(ds, uv);
+        float2 dUV = getDepthUV(uv, u.depthFlipY);
+        float rawD = depthTex.sample(ds, dUV);
         float centerZ = linearizeDepth(rawD);
 
-        if (isHUD > 0.5h || rawD >= 0.9985 || u.aoIntensity <= 0.01) {
-            return half4(0.0h, half(centerZ), isHUD, 1.0h);
+        if (rawD >= 0.9990 || u.aoIntensity <= 0.01) {
+            return half4(0.0h, half(centerZ), 0.0h, 1.0h);
         }
 
-        float zL = linearizeDepth(depthTex.sample(ds, uv + float2(-texel.x, 0.0)));
-        float zR = linearizeDepth(depthTex.sample(ds, uv + float2( texel.x, 0.0)));
-        float zD = linearizeDepth(depthTex.sample(ds, uv + float2(0.0, -texel.y)));
-        float zU = linearizeDepth(depthTex.sample(ds, uv + float2(0.0,  texel.y)));
+        float zL = linearizeDepth(depthTex.sample(ds, getDepthUV(uv + float2(-texel.x, 0.0), u.depthFlipY)));
+        float zR = linearizeDepth(depthTex.sample(ds, getDepthUV(uv + float2( texel.x, 0.0), u.depthFlipY)));
+        float zU = linearizeDepth(depthTex.sample(ds, getDepthUV(uv + float2(0.0, -texel.y), u.depthFlipY)));
+        float zD = linearizeDepth(depthTex.sample(ds, getDepthUV(uv + float2(0.0,  texel.y), u.depthFlipY)));
 
         float3 pC = getViewPos(uv, centerZ);
         float3 pL = getViewPos(uv + float2(-texel.x, 0.0), zL);
         float3 pR = getViewPos(uv + float2( texel.x, 0.0), zR);
-        float3 pD = getViewPos(uv + float2(0.0, -texel.y), zD);
-        float3 pU = getViewPos(uv + float2(0.0,  texel.y), zU);
+        float3 pU = getViewPos(uv + float2(0.0, -texel.y), zU);
+        float3 pD = getViewPos(uv + float2(0.0,  texel.y), zD);
 
         float3 dPdx = (abs(zR - centerZ) < abs(centerZ - zL)) ? (pR - pC) : (pC - pL);
-        float3 dPdy = (abs(zU - centerZ) < abs(centerZ - zD)) ? (pU - pC) : (pC - pD);
+        float3 dPdy = (abs(zD - centerZ) < abs(centerZ - zU)) ? (pD - pC) : (pC - pU);
+        // Normal menghadap kamera (-Z)
         float3 normal = normalize(cross(dPdy, dPdx));
 
         float scale = max(u.resY, 1.0) / 1080.0;
-        float radiusPx = clamp((u.aoRadius * 48.0 * scale) / max(pC.z * 0.14, 0.55), 5.0, 52.0);
-        float worldRadius = clamp(u.aoRadius * 1.35, 0.25, 3.5);
+        float radiusPx = clamp((u.aoRadius * 36.0 * scale) / max(pC.z * 0.16, 0.65), 4.0, 38.0);
+        float worldRadius = clamp(u.aoRadius * 1.10, 0.25, 2.5);
         float angle0 = ignNoise(in.position.xy) * 6.2831853;
 
         float totalAO = 0.0;
@@ -300,33 +309,37 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
             float2 offs = float2(cos(th), sin(th)) * r;
             float2 sUV = clamp(uv + offs * texel * radiusPx, float2(0.002), float2(0.998));
 
-            float sRaw = depthTex.sample(ds, sUV);
-            if (sRaw >= 0.9985) continue;
+            float sRaw = depthTex.sample(ds, getDepthUV(sUV, u.depthFlipY));
+            if (sRaw >= 0.9990) continue;
 
             float sZ = linearizeDepth(sRaw);
             float3 sPos = getViewPos(sUV, sZ);
             float3 v = sPos - pC;
             float dist = length(v);
+            float zJump = abs(sPos.z - pC.z);
 
-            if (dist > 0.015 && dist < worldRadius) {
+            // Guard ketat mencegah halo hitam di sekeliling karakter/objek
+            if (dist > 0.02 && dist < worldRadius && zJump < worldRadius * 0.60) {
                 float nDotV = dot(normal, v / dist);
-                float occ = max(0.0, nDotV - 0.15);
-                float rangeFalloff = 1.0 - smoothstep(worldRadius * 0.35, worldRadius, dist);
+                float occ = max(0.0, nDotV - 0.18);
+                float rangeFalloff = 1.0 - smoothstep(worldRadius * 0.30, worldRadius, dist);
                 totalAO += occ * rangeFalloff;
             }
         }
 
-        float distFade = 1.0 - smoothstep(0.25, 0.65, centerZ);
-        float occlusion = clamp((totalAO / 12.0) * u.aoIntensity * 2.4 * distFade, 0.0, 0.82);
-        return half4(half(occlusion), half(centerZ), isHUD, 1.0h);
+        float distFade = 1.0 - smoothstep(0.18, 0.55, centerZ);
+        float occlusion = clamp((totalAO / 12.0) * u.aoIntensity * 2.2 * distFade, 0.0, 0.72);
+        return half4(half(occlusion), half(centerZ), 0.0h, 1.0h);
     }
 
-    if (isHUD > 0.5h || u.aoIntensity <= 0.01) {
-        return half4(0.0h, centerLuma, isHUD, 1.0h);
+    // Fallback 2D Luminance AO
+    half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
+    if (u.aoIntensity <= 0.01) {
+        return half4(0.0h, centerLuma, 0.0h, 1.0h);
     }
 
     float scale = max(u.resY, 1.0) / 1080.0;
-    float baseRadius = max(4.0, u.aoRadius * 22.0 * scale);
+    float baseRadius = max(4.0, u.aoRadius * 20.0 * scale);
     half normFactor = 1.0h / max(centerLuma + 0.15h, 0.22h);
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
 
@@ -345,10 +358,10 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         }
     }
 
-    totalAO = (totalAO / 12.0h) * half(u.aoIntensity * 1.3);
+    totalAO = (totalAO / 12.0h) * half(u.aoIntensity * 1.25);
     half horizonFade = half(smoothstep(0.12, 0.48, uv.y));
-    half occlusion = clamp(totalAO * horizonFade, 0.0h, 0.75h);
-    return half4(occlusion, centerLuma, isHUD, 1.0h);
+    half occlusion = clamp(totalAO * horizonFade, 0.0h, 0.65h);
+    return half4(occlusion, centerLuma, 0.0h, 1.0h);
 }
 
 // PASS 2: Komposit Akhir
@@ -367,34 +380,36 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
     half4 base = colorTex.sample(s, uv);
     half4 aoC  = aoTex.sample(s, uv);
-    if (aoC.b > 0.35h) return base;
 
-    float rawD = (u.hasDepth > 0.5) ? depthTex.sample(ds, uv) : 1.0;
+    float rawD = (u.hasDepth > 0.5) ? depthTex.sample(ds, getDepthUV(uv, u.depthFlipY)) : 1.0;
     float zLin = (u.hasDepth > 0.5) ? linearizeDepth(rawD) : float(aoC.g);
 
+    // Mode Debug Z-Buffer
     if (u.depthDebug > 0.5) {
         if (u.hasDepth < 0.5) {
             return half4(0.85h, 0.15h, 0.25h, 1.0h);
         }
-        half visD = half(pow(saturate(zLin), 0.45));
+        half visD = half(pow(saturate(zLin), 0.42));
         return half4(visD, visD, visD, 1.0h);
     }
 
+    // 1. FXAA Anti-Aliasing
     half3 src = (u.fxaaStrength > 0.01)
               ? applyFXAA(colorTex, s, uv, texel, base.rgb, u.fxaaStrength)
               : base.rgb;
     half3 col = src;
     float noise = ignNoise(in.position.xy);
 
-    if (u.hasDepth > 0.5 && u.dofIntensity > 0.01 && rawD < 0.9985) {
-        float coc = smoothstep(u.dofFocus, min(u.dofFocus + 0.35, 0.95), zLin);
+    // 2. True 3D Depth of Field (Bokeh DoF berbasis Z-Buffer)
+    if (u.hasDepth > 0.5 && u.dofIntensity > 0.01 && rawD < 0.9990) {
+        float coc = smoothstep(u.dofFocus, min(u.dofFocus + 0.40, 0.95), zLin);
         if (coc > 0.02) {
             constexpr float2 bokDirs[8] = {
                 float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
                 float2( 0.7071,  0.7071), float2(-0.7071,  0.7071),
                 float2( 0.7071, -0.7071), float2(-0.7071, -0.7071)
             };
-            float blurRad = coc * u.dofIntensity * 14.0 * scale;
+            float blurRad = coc * u.dofIntensity * 12.0 * scale;
             float rot = noise * 6.2831853;
             float cs = cos(rot), sn = sin(rot);
             float2x2 rotMat = float2x2(cs, -sn, sn, cs);
@@ -404,8 +419,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             for (int i = 0; i < 8; i++) {
                 float2 offs = (rotMat * bokDirs[i]) * texel * blurRad;
                 float2 sUV = clamp(uv + offs, float2(0.002), float2(0.998));
-                float sZ = linearizeDepth(depthTex.sample(ds, sUV));
-                if (sZ >= zLin - 0.02 && aoTex.sample(s, sUV).b <= 0.35h) {
+                float sZ = linearizeDepth(depthTex.sample(ds, getDepthUV(sUV, u.depthFlipY)));
+                if (sZ >= zLin - 0.015) {
                     dofAcc += colorTex.sample(s, sUV).rgb;
                     dofW += 1.0h;
                 }
@@ -414,22 +429,23 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
+    // 3. Smooth Camera Motion Blur (Tanpa ghosting saat kamera diam)
     if (u.motionBlur > 0.01) {
         float2 centerDir = uv - 0.5;
         float dist = length(centerDir);
-        float radialMask = smoothstep(0.15, 0.85, dist);
+        float radialMask = smoothstep(0.18, 0.88, dist);
         radialMask *= radialMask;
 
-        float2 rawVec = float2(u.velX, u.velY) * 0.042
-                      + centerDir * (u.speedFactor * 0.052 * radialMask);
+        float2 rawVec = float2(u.velX, u.velY) * 0.038
+                      + centerDir * (u.speedFactor * 0.048 * radialMask);
         rawVec *= u.motionBlur;
 
         float rawLen = length(rawVec);
-        float maxLen = 0.075;
+        float maxLen = 0.068;
         float compLen = (rawLen > 1e-5) ? (rawLen / (1.0 + rawLen / maxLen)) : 0.0;
         float2 blurVec = (rawLen > 1e-5) ? (rawVec * (compLen / rawLen)) : float2(0.0);
 
-        if (compLen > 0.0004) {
+        if (compLen > 0.0012) {
             half3 mbAccum = col;
             half mbWeight = 1.0h;
             float jitter = noise - 0.5;
@@ -437,57 +453,55 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             for (int i = 1; i <= 8; i++) {
                 float t = (float(i) + jitter * 0.75) / 8.5;
                 float2 sUV = clamp(uv - blurVec * t, float2(0.002), float2(0.998));
-                if (aoTex.sample(s, sUV).b <= 0.35h) {
-                    half w = half(0.5 + 0.5 * cos(t * 3.14159265));
-                    mbAccum += colorTex.sample(s, sUV).rgb * w;
-                    mbWeight += w;
-                }
+                half w = half(0.5 + 0.5 * cos(t * 3.14159265));
+                mbAccum += colorTex.sample(s, sUV).rgb * w;
+                mbWeight += w;
             }
             col = mbAccum / mbWeight;
-        }
 
-        float2 prevUV = clamp(uv - blurVec * 0.45, float2(0.002), float2(0.998));
-        if (aoTex.sample(s, prevUV).b <= 0.35h) {
+            float2 prevUV = clamp(uv - blurVec * 0.40, float2(0.002), float2(0.998));
             half3 prevCol = prevTex.sample(s, prevUV).rgb;
-            half lumaDiff = abs(getLuma(src) - getLuma(prevCol));
-            half motionMask = saturate(half(compLen * 28.0) + lumaDiff * 1.6h);
-            half temporalWeight = saturate(half(u.motionBlur * 0.32) * motionMask);
+            half motionMask = saturate(half(compLen * 24.0));
+            half temporalWeight = saturate(half(u.motionBlur * 0.25) * motionMask);
             col = mix(col, prevCol, temporalWeight);
         }
     }
 
+    // 4. Geometry-Aware Bilateral AO Blur
     if (u.aoIntensity > 0.01) {
-        constexpr float2 o4[4] = { float2(3.0, 0.0), float2(-3.0, 0.0), float2(0.0, 3.0), float2(0.0, -3.0) };
+        constexpr float2 o4[4] = { float2(2.5, 0.0), float2(-2.5, 0.0), float2(0.0, 2.5), float2(0.0, -2.5) };
         half ao = aoC.r;
         half wsum = 1.0h;
-        half edgeSharpness = (u.hasDepth > 0.5) ? 45.0h : 12.0h;
+        half edgeSharpness = (u.hasDepth > 0.5) ? 65.0h : 14.0h;
         for (int i = 0; i < 4; i++) {
             half4 a = aoTex.sample(s, uv + o4[i] * texel);
-            half w = (a.b > 0.35h) ? 0.0h : exp(-abs(a.g - aoC.g) * edgeSharpness);
+            half w = exp(-abs(a.g - aoC.g) * edgeSharpness);
             ao += a.r * w;
             wsum += w;
         }
         col *= (1.0h - ao / wsum);
     }
 
-    if (u.hasDepth > 0.5 && u.fogIntensity > 0.01 && rawD < 0.9985) {
-        float fogStart = 0.04;
-        float fogFactor = 1.0 - exp(-max(0.0, zLin - fogStart) * (u.fogDensity * 8.5));
-        fogFactor = saturate(fogFactor * u.fogIntensity);
-        half3 horizonCol = colorTex.sample(s, float2(uv.x, 0.22)).rgb;
-        half3 fogCol = mix(half3(0.72h, 0.78h, 0.86h), horizonCol, 0.65h);
+    // 5. Subtle 3D Atmospheric Distance Fog (Hanya jarak jauh)
+    if (u.hasDepth > 0.5 && u.fogIntensity > 0.01 && rawD < 0.9990) {
+        float fogStart = 0.14;
+        float fogFactor = 1.0 - exp(-max(0.0, zLin - fogStart) * (u.fogDensity * 5.0));
+        fogFactor = saturate(fogFactor * u.fogIntensity * 0.75);
+        half3 fogCol = half3(0.66h, 0.74h, 0.84h);
         col = mix(col, fogCol, half(fogFactor));
     }
 
+    // 6. Adaptive Sharpen
     if (u.sharpness > 0.01) {
         half3 blur = 0.25h * (colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb +
                               colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
-        half3 detail = clamp(src - blur, -0.15h, 0.15h);
-        col += detail * half(u.sharpness * 0.9);
+        half3 detail = clamp(src - blur, -0.14h, 0.14h);
+        col += detail * half(u.sharpness * 0.85);
     }
 
+    // 7. Highlight-Only 8-Tap Bloom (Tidak membuat jalanan memutih)
     if (u.bloomIntensity > 0.01) {
         constexpr float2 dirsInner[4] = {
             float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
@@ -502,20 +516,23 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         for (int i = 0; i < 4; i++) {
             half3 c1 = colorTex.sample(s, clamp(uv + dirsInner[i] * r1 * texel, float2(0.002), float2(0.998))).rgb;
             half3 c2 = colorTex.sample(s, clamp(uv + dirsOuter[i] * r2 * texel, float2(0.002), float2(0.998))).rgb;
-            acc += c1 * smoothstep(0.55h, 0.95h, getLuma(c1));
-            acc += c2 * smoothstep(0.55h, 0.95h, getLuma(c2)) * 0.85h;
+            acc += c1 * smoothstep(0.76h, 1.00h, getLuma(c1));
+            acc += c2 * smoothstep(0.76h, 1.00h, getLuma(c2)) * 0.85h;
         }
-        col += (acc / 7.4h) * half(u.bloomIntensity * 0.9);
+        col += (acc / 7.4h) * half(u.bloomIntensity * 0.85);
     }
 
+    // 8. Filmic Tonemap
     if (u.tonemap > 0.01) {
-        col = mix(col, acesFilm(col * 1.08h), half(saturate(u.tonemap)));
+        col = mix(col, acesFilm(col * 1.05h), half(saturate(u.tonemap)));
     }
 
+    // 9. ColorMod GTA SA
     if (u.colormodIntensity > 0.005 || abs(u.colormodVibrance) > 0.005 || abs(u.colormodTemp) > 0.005) {
         col = applyColorMod(col, u.colormodIntensity, u.colormodVibrance, u.colormodTemp);
     }
 
+    // 10. Color Grading
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
         half3 graded = (col - 0.5h) * (1.0h + 0.18h * g) + 0.5h;
@@ -525,6 +542,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, saturate(graded), saturate(g * 0.8h));
     }
 
+    // 11. Saturation & Vignette
     col = mix(half3(getLuma(col)), col, half(u.saturation));
 
     if (u.vignette > 0.01) {
@@ -533,6 +551,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= 1.0h - half(u.vignette) * v * v * 0.7h;
     }
 
+    // 12. Dither Anti-Banding
     col += half((noise - 0.5) / 255.0);
 
     return half4(saturate(col), base.a);
@@ -672,7 +691,8 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         g_sharpness, g_tonemap, g_motionBlur, g_velX,
         g_velY, g_speedFactor, g_fxaaStrength, g_colormodIntensity,
         g_colormodVibrance, g_colormodTemp, g_dofIntensity, g_dofFocus,
-        g_fogIntensity, g_fogDensity, hasValidDepth ? 1.0f : 0.0f, g_depthDebug ? 1.0f : 0.0f
+        g_fogIntensity, g_fogDensity, hasValidDepth ? 1.0f : 0.0f, g_depthDebug ? 1.0f : 0.0f,
+        g_depthFlipY ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f
     };
 
     MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
@@ -740,6 +760,7 @@ extern "C" {
     __attribute__((visibility("default"))) void SetFogIntensity(float val)       { g_fogIntensity = val; }
     __attribute__((visibility("default"))) void SetFogDensity(float val)         { g_fogDensity = val; }
     __attribute__((visibility("default"))) void SetDepthDebug(bool enabled)      { g_depthDebug = enabled; }
+    __attribute__((visibility("default"))) void SetDepthFlipY(bool enabled)      { g_depthFlipY = enabled; }
     __attribute__((visibility("default"))) void SetMotionVelocity(float vx, float vy, float speed) {
         g_velX = vx;
         g_velY = vy;
