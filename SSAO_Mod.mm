@@ -12,7 +12,6 @@ static bool g_ssaoEnabled = true;
 static GLuint ssaoProgram = 0;
 static GLuint quadVBO = 0;
 static GLuint screenTex = 0;
-static GLuint depthTex = 0;
 static int screenWidth = 0;
 static int screenHeight = 0;
 
@@ -27,63 +26,88 @@ const char* vsSource = R"(
     }
 )";
 
-// --- FRAGMENT SHADER (SSAO Post-Processing) ---
+// --- FRAGMENT SHADER (Screen-Space Normal & Cavity SSAO) ---
 const char* fsSource = R"(
     precision highp float;
     varying vec2 v_uv;
     uniform sampler2D u_colorTex;
-    uniform sampler2D u_depthTex;
     uniform float u_intensity;
     uniform float u_radius;
     uniform vec2 u_res;
 
-    float getLinearDepth(vec2 uv) {
-        float z = texture2D(u_depthTex, uv).r;
-        float n = 0.1;
-        float f = 1000.0;
-        return (2.0 * n) / (f + n - z * (f - n));
+    float getLuma(vec3 c) {
+        return dot(c, vec3(0.299, 0.587, 0.114));
     }
 
     void main() {
-        vec4 color = texture2D(u_colorTex, v_uv);
-        float depth = getLinearDepth(v_uv);
-        
-        if (depth >= 0.98) {
-            gl_FragColor = color;
+        vec4 baseColor = texture2D(u_colorTex, v_uv);
+        float centerLuma = getLuma(baseColor.rgb);
+        vec2 texel = 1.0 / u_res;
+
+        // Perlindungan area langit agar tidak muncul bayangan kotor
+        bool isSky = (centerLuma > 0.62 && baseColor.b > baseColor.r * 1.05 && v_uv.y > 0.45);
+        if (isSky) {
+            gl_FragColor = baseColor;
             return;
         }
 
-        float ao = 0.0;
-        vec2 texel = 1.0 / u_res;
-        vec2 dirs[8];
-        dirs[0] = vec2(-1.0, -1.0); dirs[1] = vec2(1.0, -1.0);
-        dirs[2] = vec2(-1.0,  1.0); dirs[3] = vec2(1.0,  1.0);
-        dirs[4] = vec2(-1.0,  0.0); dirs[5] = vec2(1.0,  0.0);
-        dirs[6] = vec2( 0.0, -1.0); dirs[7] = vec2(0.0,  1.0);
+        // Rekonstruksi normal permukaan dari gradien luminansi sekitar
+        float lL = getLuma(texture2D(u_colorTex, v_uv - vec2(texel.x, 0.0)).rgb);
+        float lR = getLuma(texture2D(u_colorTex, v_uv + vec2(texel.x, 0.0)).rgb);
+        float lD = getLuma(texture2D(u_colorTex, v_uv - vec2(0.0, texel.y)).rgb);
+        float lU = getLuma(texture2D(u_colorTex, v_uv + vec2(0.0, texel.y)).rgb);
+        vec3 normal = normalize(vec3((lL - lR) * 4.0, (lD - lU) * 4.0, 1.0));
 
-        for (int i = 0; i < 8; i++) {
-            vec2 offset = dirs[i] * texel * (u_radius * 12.0);
-            float sampleDepth = getLinearDepth(v_uv + offset);
-            float diff = depth - sampleDepth;
-            if (diff > 0.0004 && diff < 0.04) {
-                ao += 1.0;
+        // 12 titik sampling melingkar (inner + outer ring)
+        vec2 dirs[12];
+        dirs[0]  = vec2(-0.707, -0.707); dirs[1]  = vec2( 0.707, -0.707);
+        dirs[2]  = vec2(-0.707,  0.707); dirs[3]  = vec2( 0.707,  0.707);
+        dirs[4]  = vec2(-1.000,  0.000); dirs[5]  = vec2( 1.000,  0.000);
+        dirs[6]  = vec2( 0.000, -1.000); dirs[7]  = vec2( 0.000,  1.000);
+        dirs[8]  = vec2(-0.382, -0.923); dirs[9]  = vec2( 0.923, -0.382);
+        dirs[10] = vec2(-0.923,  0.382); dirs[11] = vec2( 0.382,  0.923);
+
+        float ao = 0.0;
+        float maxRadius = max(2.0, u_radius * 18.0);
+
+        for (int i = 0; i < 12; i++) {
+            float ringScale = (i < 4) ? 0.45 : 1.0;
+            vec2 offset = dirs[i] * texel * maxRadius * ringScale;
+            vec2 sampleUV = clamp(v_uv + offset, vec2(0.001), vec2(0.999));
+            
+            vec3 sampleColor = texture2D(u_colorTex, sampleUV).rgb;
+            float sampleLuma = getLuma(sampleColor);
+            
+            // Hitung cekungan/oklusi saat area sekitar lebih tinggi/terang dari titik tengah
+            float diff = sampleLuma - centerLuma;
+            if (diff > 0.008 && diff < 0.35) {
+                vec3 sampleDir = normalize(vec3(dirs[i] * ringScale, diff * 3.0));
+                float nDotS = max(0.0, dot(normal, sampleDir));
+                float falloff = 1.0 - smoothstep(0.15, 0.35, diff);
+                ao += nDotS * falloff;
             }
         }
 
-        ao = (ao / 8.0) * u_intensity;
-        vec3 finalRGB = color.rgb * (1.0 - clamp(ao, 0.0, 0.85));
-        gl_FragColor = vec4(finalRGB, color.a);
+        ao = (ao / 12.0) * u_intensity * 1.45;
+        // Kurangi sedikit pada jarak pandang jauh (bagian atas horizon)
+        float distFade = 1.0 - smoothstep(0.45, 0.85, v_uv.y);
+        ao *= mix(0.45, 1.0, distFade);
+
+        float shadowFactor = 1.0 - clamp(ao, 0.0, 0.82);
+        vec3 finalRGB = baseColor.rgb * shadowFactor;
+
+        gl_FragColor = vec4(finalRGB, baseColor.a);
     }
 )";
 
-GLuint CompileShader(GLenum type, const char* src) {
+static GLuint CompileShader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
     return s;
 }
 
-void SetupGraphics(int w, int h) {
+static void SetupGraphics(int w, int h) {
     if (ssaoProgram == 0) {
         GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSource);
         GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSource);
@@ -92,7 +116,6 @@ void SetupGraphics(int w, int h) {
         glAttachShader(ssaoProgram, fs);
         glLinkProgram(ssaoProgram);
 
-        // Fullscreen Quad (X, Y, U, V)
         GLfloat quadVertices[] = {
             -1.0f,  1.0f,  0.0f, 1.0f,
             -1.0f, -1.0f,  0.0f, 0.0f,
@@ -116,6 +139,8 @@ void SetupGraphics(int w, int h) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 }
 
@@ -126,7 +151,7 @@ extern "C" {
     __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_ssaoRadius = val; }
 }
 
-// --- METHOD SWIZZLING (PENGGANTI CYDIA SUBSTRATE UNTUK NON-JB) ---
+// --- METHOD SWIZZLING ---
 @implementation EAGLContext (SSAO_Hook)
 
 + (void)load {
@@ -144,15 +169,42 @@ extern "C" {
 
 - (BOOL)ssao_presentRenderbuffer:(NSUInteger)target {
     if (g_ssaoEnabled) {
-        GLint viewport[4];
-        glGetIntegerv(GL_VIEWPORT, viewport);
-        int w = viewport[2];
-        int h = viewport[3];
+        GLint w = 0, h = 0;
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+
+        if (w <= 0 || h <= 0) {
+            GLint vp[4];
+            glGetIntegerv(GL_VIEWPORT, vp);
+            w = vp[2];
+            h = vp[3];
+        }
 
         if (w > 0 && h > 0) {
+            // Simpan state OpenGL game & ImGui agar tidak bentrok
+            GLint prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevArrayBuf = 0;
+            GLint prevViewport[4];
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
+            glGetIntegerv(GL_VIEWPORT, prevViewport);
+
+            GLboolean wasScissor = glIsEnabled(GL_SCISSOR_TEST);
+            GLboolean wasDepth   = glIsEnabled(GL_DEPTH_TEST);
+            GLboolean wasBlend   = glIsEnabled(GL_BLEND);
+            GLboolean wasCull    = glIsEnabled(GL_CULL_FACE);
+
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+            glDisable(GL_CULL_FACE);
+            glViewport(0, 0, w, h);
+
             SetupGraphics(w, h);
 
             // Salin frame layar saat ini ke tekstur
+            glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, screenTex);
             glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
 
@@ -160,24 +212,34 @@ extern "C" {
             glUniform1f(glGetUniformLocation(ssaoProgram, "u_intensity"), g_ssaoIntensity);
             glUniform1f(glGetUniformLocation(ssaoProgram, "u_radius"), g_ssaoRadius);
             glUniform2f(glGetUniformLocation(ssaoProgram, "u_res"), (float)w, (float)h);
-
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, screenTex);
             glUniform1i(glGetUniformLocation(ssaoProgram, "u_colorTex"), 0);
 
-            // Render Quad ke layar
             glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
             GLint posLoc = glGetAttribLocation(ssaoProgram, "a_pos");
-            GLint uvLoc = glGetAttribLocation(ssaoProgram, "a_uv");
+            GLint uvLoc  = glGetAttribLocation(ssaoProgram, "a_uv");
             glEnableVertexAttribArray(posLoc);
             glEnableVertexAttribArray(uvLoc);
             glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)0);
-            glVertexAttribPointer(uvLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)(2 * sizeof(GLfloat)));
+            glVertexAttribPointer(uvLoc,  2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void*)(2 * sizeof(GLfloat)));
 
             glDrawArrays(GL_TRIANGLES, 0, 6);
+
+            glDisableVertexAttribArray(posLoc);
+            glDisableVertexAttribArray(uvLoc);
+
+            // Kembalikan seluruh state OpenGL semula
+            glUseProgram(prevProgram);
+            glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuf);
+            glActiveTexture(prevActiveTex);
+            glBindTexture(GL_TEXTURE_2D, prevTex);
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+
+            if (wasScissor) glEnable(GL_SCISSOR_TEST);
+            if (wasDepth)   glEnable(GL_DEPTH_TEST);
+            if (wasBlend)   glEnable(GL_BLEND);
+            if (wasCull)    glEnable(GL_CULL_FACE);
         }
     }
-    // Panggil fungsi asli
     return [self ssao_presentRenderbuffer:target];
 }
 
