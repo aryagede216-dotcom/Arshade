@@ -3,11 +3,12 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <os/lock.h>
 #include <dlfcn.h>
 #include <stdio.h>
 
 // ============================================================================
-// State & Uniforms (Default Master OFF saat login)
+// State & Uniforms
 // ============================================================================
 static bool  g_shaderEnabled    = false;
 static float g_aoIntensity      = 1.25f;
@@ -29,10 +30,10 @@ static int  g_lastH   = 0;
 static int  g_depthW  = 0;
 static int  g_depthH  = 0;
 static bool g_hasValidDepth = false;
+static bool g_memorylessSkipped = false;
 static char g_statusStr[64]    = "Siap";
 static char g_debugBuffer[256] = "";
 
-// 16 float = 64 byte (16-byte aligned untuk Metal constant buffer)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -59,15 +60,16 @@ static MTLPixelFormat             g_mtlFormat        = MTLPixelFormatInvalid;
 static id<MTLTexture>             g_mtlCopyTex       = nil;
 static id<MTLTexture>             g_mtlAOTex         = nil;
 static id<MTLTexture>             g_mtlDepthCopyTex  = nil;
+static id<MTLTexture>             g_mtlDepthViewTex  = nil;
 static id<MTLTexture>             g_mtlDummyDepthTex = nil;
 static MTLPixelFormat             g_mtlDepthFormat   = MTLPixelFormatInvalid;
 static NSUInteger                 g_mtlW             = 0;
 static NSUInteger                 g_mtlH             = 0;
 
-// Pelacak Render Pass 3D aktif pada CommandBuffer saat ini
-static void *g_activeCmdBuf       = NULL;
-static void *g_activeDepthEncoder = NULL;
-static id<MTLTexture> g_activeDepthTex = nil;
+static os_unfair_lock g_depthLock = OS_UNFAIR_LOCK_INIT;
+static uintptr_t g_activeCmdBufPtr       = 0;
+static uintptr_t g_activeDepthEncoderPtr = 0;
+static id<MTLTexture> g_activeDepthTex   = nil;
 
 // ============================================================================
 // Metal Shader (3D View-Space MXAO + Composite)
@@ -121,7 +123,6 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
-// Konversi nilai Depth Buffer [0..1] menjadi jarak 3D linear (meter) dari kamera
 inline float linearizeDepth(float d) {
     const float zNear = 0.40;
     const float zFar  = 450.0;
@@ -129,7 +130,6 @@ inline float linearizeDepth(float d) {
     return (zNear * zFar) / denom;
 }
 
-// Rekonstruksi koordinat 3D View-Space (+X kanan, +Y atas, +Z depan)
 inline float3 getViewPos(float2 uv, float rawDepth, float aspect) {
     float z = linearizeDepth(rawDepth);
     const float tanHalfFovY = 0.42;
@@ -139,7 +139,6 @@ inline float3 getViewPos(float2 uv, float rawDepth, float aspect) {
                   z);
 }
 
-// Deteksi garis tipis 1-piksel (teks chat, radar, ikon HUD) agar HUD tetap bersih
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
@@ -151,7 +150,6 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     return (horzLine || vertLine || maxJump > 0.74h);
 }
 
-// PASS 1: 3D Depth-Buffer MXAO (dengan fallback 2D otomatis jika depth belum tersedia)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           depth2d<float> depthTex [[texture(1)]],
@@ -171,17 +169,14 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
 
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
 
-    // MODE 3D: Menggunakan Depth Buffer asli dari GPU
     if (u.hasDepth > 0.5) {
         float cDepth = depthTex.sample(ds, uv);
         float3 posC = getViewPos(uv, cDepth, aspect);
 
-        // Abaikan langit & jarak sangat jauh (skybox)
         if (cDepth >= 0.9996 || posC.z > 165.0) {
             return half4(0.0h, 1.0h, isHUD, 1.0h);
         }
 
-        // Rekonstruksi Normal Permukaan 3D anti-bleeding (minimum depth discontinuity)
         float dL = depthTex.sample(ds, clamp(uv + float2(-texel.x, 0.0), float2(0.001), float2(0.999)));
         float dR = depthTex.sample(ds, clamp(uv + float2( texel.x, 0.0), float2(0.001), float2(0.999)));
         float dU = depthTex.sample(ds, clamp(uv + float2(0.0, -texel.y), float2(0.001), float2(0.999)));
@@ -196,7 +191,6 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
 
         float3 normal = normalize(cross(dPdy, dPdx) + float3(0.0, 0.0, -1e-6));
 
-        // Radius 3D dalam meter (layer kontak rapat + layer lingkungan lebar)
         float contactWorldR = max(0.35, u.aoRadius * 0.95);
         float broadWorldR   = max(1.10, u.aoRadius * 2.85);
         const float tanHalfFovY = 0.42;
@@ -247,32 +241,45 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         float distFade = 1.0 - smoothstep(95.0, 165.0, posC.z);
         float shapedAO = pow(saturate(rawAO), 0.82) * u.aoIntensity * 2.35 * distFade;
 
-        // Simpan kedalaman ternormalisasi di kanal G untuk bilateral edge-aware filter
         half normDepth = half(saturate(posC.z / 80.0));
         return half4(half(clamp(shapedAO, 0.0, 0.86)), normDepth, isHUD, 1.0h);
     }
 
-    // FALLBACK 2D: Hanya aktif sementara jika frame belum memiliki depth buffer
+    // Fallback 2D ENB-style jika device memakai Memoryless Depth
     float scale = max(u.resY, 1.0) / 1080.0;
-    float baseRadius = max(4.0, u.aoRadius * 18.0 * scale);
-    half normFactor = 1.0h / max(centerLuma + 0.14h, 0.20h);
-    half totalAO = 0.0h;
-    for (int i = 0; i < 16; i++) {
+    float tightRadius = max(3.5, u.aoRadius * 8.5 * scale);
+    float wideRadius  = max(12.0, u.aoRadius * 34.0 * scale);
+    half normFactor = 1.0h / max(centerLuma + 0.11h, 0.16h);
+    half contactAO = 0.0h;
+    half broadAO   = 0.0h;
+    half brightNeighbors = 0.0h;
+
+    for (int i = 0; i < 24; i++) {
         float fi = float(i);
-        float r = sqrt((fi + 0.5) / 16.0);
+        float r = sqrt((fi + 0.5) / 24.0);
         float th = fi * 2.3999632 + angle0;
-        float2 sUV = clamp(uv + float2(cos(th), sin(th)) * r * texel * baseRadius, float2(0.002), float2(0.998));
+        float rad = (i < 12) ? (tightRadius * (r * 1.414)) : (wideRadius * r);
+        float2 sUV = clamp(uv + float2(cos(th), sin(th)) * texel * rad, float2(0.002), float2(0.998));
         half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
         half diff = (sLuma - centerLuma) * normFactor;
-        if (diff > 0.02h) {
-            totalAO += smoothstep(0.02h, 0.45h, diff) * (1.0h - smoothstep(0.65h, 1.35h, diff)) * half(1.0 - 0.45 * r);
+        if (diff > 0.015h) {
+            if (i < 12) {
+                contactAO += smoothstep(0.015h, 0.42h, diff) * half(1.0 - 0.35 * r);
+            } else {
+                broadAO += smoothstep(0.020h, 0.55h, diff) * (1.0h - smoothstep(0.85h, 1.65h, diff)) * half(1.0 - 0.45 * r);
+            }
         }
+        brightNeighbors += smoothstep(0.58h, 0.85h, sLuma);
     }
-    half occ2D = clamp((totalAO / 16.0h) * half(u.aoIntensity * 1.45), 0.0h, 0.72h);
+
+    half raw2D = (contactAO / 12.0h) * 0.72h + (broadAO / 12.0h) * 0.68h;
+    half shaped2D = pow(saturate(raw2D), 0.86h) * half(u.aoIntensity * 1.55);
+    half avgBright = brightNeighbors / 24.0h;
+    half skySuppress = 1.0h - (smoothstep(0.55h, 0.85h, avgBright) * (1.0h - smoothstep(0.08h, 0.42h, half(uv.y))));
+    half occ2D = clamp(shaped2D * skySuppress, 0.0h, 0.84h);
     return half4(occ2D, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -301,7 +308,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 1. Smooth Camera & Speed Motion Blur
     if (u.motionBlur > 0.01) {
         float2 centerDir = uv - 0.5;
         float dist = length(centerDir);
@@ -336,13 +342,12 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // 2. 9-Tap Depth-Aware Bilateral 3D MXAO + ENB Shadow Richness
     if (useAO) {
         constexpr float2 o8[8] = {
             float2( 2.2,  0.0), float2(-2.2,  0.0), float2( 0.0,  2.2), float2( 0.0, -2.2),
             float2( 1.8,  1.8), float2(-1.8,  1.8), float2( 1.8, -1.8), float2(-1.8, -1.8)
         };
-        half depthSensitivity = (u.hasDepth > 0.5) ? 48.0h : 14.0h;
+        half depthSensitivity = (u.hasDepth > 0.5) ? 48.0h : 15.0h;
         half ao = aoC.r * 1.5h;
         half wsum = 1.5h;
         for (int i = 0; i < 8; i++) {
@@ -354,11 +359,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
         half finalAO = saturate(ao / wsum);
         half aoDarken = pow(max(1.0h - finalAO, 0.08h), 1.25h);
-        half3 shadowRich = pow(max(col, half3(0.0001h)), half3(1.0h + finalAO * 0.32h));
-        col = mix(col, shadowRich, saturate(finalAO * 1.10h)) * aoDarken;
+        half3 shadowRich = pow(max(col, half3(0.0001h)), half3(1.0h + finalAO * 0.34h));
+        col = mix(col, shadowRich, saturate(finalAO * 1.12h)) * aoDarken;
     }
 
-    // 3. Adaptive Sharpen
     if (u.sharpness > 0.01) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
@@ -371,7 +375,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 1.25) * edgeGuard;
     }
 
-    // 4. Bloom (meredam langit terang merata)
     if (u.bloomIntensity > 0.01) {
         constexpr float2 dirs[4]  = { float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0) };
         constexpr float2 rots[3]  = { float2(1.0, 0.0), float2(0.8660, 0.5), float2(0.5, 0.8660) };
@@ -401,12 +404,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += bloomAdd * (1.0h - col);
     }
 
-    // 5. Filmic ACES Tonemap
     if (u.tonemap > 0.01) {
         col = mix(col, acesFilm(col * 1.04h), half(saturate(u.tonemap)));
     }
 
-    // 6. Color Grading
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
         half3 graded = (col - 0.5h) * (1.0h + 0.16h * g) + 0.5h;
@@ -416,7 +417,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, saturate(graded), saturate(g * 0.75h));
     }
 
-    // 7. Saturation & Vignette
     col = mix(half3(getLuma(col)), col, half(u.saturation));
 
     if (u.vignette > 0.01) {
@@ -434,6 +434,12 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 // ============================================================================
 // Pipeline & Resource Setup
 // ============================================================================
+static bool IsSupportedDepthFormat(MTLPixelFormat fmt) {
+    return (fmt == MTLPixelFormatDepth32Float ||
+            fmt == MTLPixelFormatDepth16Unorm ||
+            fmt == MTLPixelFormatDepth32Float_Stencil8);
+}
+
 static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
     if (!device || format == MTLPixelFormatInvalid || w < 4 || h < 4) return false;
 
@@ -443,7 +449,6 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
         if (!lib) {
             snprintf(g_statusStr, sizeof(g_statusStr), "Shader gagal compile");
-            if (err) NSLog(@"[ARshade] Shader error: %@", err);
             return false;
         }
         id<MTLFunction> vs     = [lib newFunctionWithName:@"vs_main"];
@@ -515,8 +520,15 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     Class rpdCls = objc_getClass("MTLRenderPassDescriptor");
     if (!rpdCls) return;
 
+    id<MTLTexture> depthForShader = nil;
+    os_unfair_lock_lock(&g_depthLock);
+    if (g_hasValidDepth && g_mtlDepthViewTex != nil) {
+        depthForShader = g_mtlDepthViewTex;
+    }
+    os_unfair_lock_unlock(&g_depthLock);
+
     bool runAOPass = (g_aoIntensity > 0.01f);
-    bool useDepth  = (runAOPass && g_hasValidDepth && g_mtlDepthCopyTex != nil);
+    bool useDepth  = (runAOPass && depthForShader != nil);
 
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
     if (!blit) return;
@@ -540,7 +552,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         if (!aoEnc) return;
         [aoEnc setRenderPipelineState:g_aoPipeline];
         [aoEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
-        [aoEnc setFragmentTexture:(useDepth ? g_mtlDepthCopyTex : g_mtlDummyDepthTex) atIndex:1];
+        [aoEnc setFragmentTexture:(useDepth ? depthForShader : g_mtlDummyDepthTex) atIndex:1];
         [aoEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         [aoEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [aoEnc endEncoding];
@@ -564,16 +576,28 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         snprintf(g_statusStr, sizeof(g_statusStr), "Ringan (1-Pass)");
     } else if (useDepth) {
         snprintf(g_statusStr, sizeof(g_statusStr), "3D MXAO (Depth %dx%d)", g_depthW, g_depthH);
+    } else if (g_memorylessSkipped) {
+        snprintf(g_statusStr, sizeof(g_statusStr), "2D ENB-AO (Memoryless Depth)");
     } else {
-        snprintf(g_statusStr, sizeof(g_statusStr), "2D Fallback (Menunggu Depth)");
+        snprintf(g_statusStr, sizeof(g_statusStr), "2D ENB-AO (Menunggu Depth)");
     }
 }
 
 // ============================================================================
-// C Exports & Metal Hooks (RenderPass Depth Capture + Present Drawable)
+// C Exports & Safe Metal Hooks
 // ============================================================================
 extern "C" {
-    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)    { g_shaderEnabled = enabled; if (!enabled) g_hasValidDepth = false; }
+    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)    {
+        g_shaderEnabled = enabled;
+        if (!enabled) {
+            os_unfair_lock_lock(&g_depthLock);
+            g_hasValidDepth = false;
+            g_activeCmdBufPtr = 0;
+            g_activeDepthEncoderPtr = 0;
+            g_activeDepthTex = nil;
+            os_unfair_lock_unlock(&g_depthLock);
+        }
+    }
     __attribute__((visibility("default"))) void SetSSAOIntensity(float val)     { g_aoIntensity = val; }
     __attribute__((visibility("default"))) void SetSSAORadius(float val)        { g_aoRadius = val; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float val)    { g_bloomIntensity = val; }
@@ -606,38 +630,60 @@ static void hooked_endEncoding(id self, SEL _cmd) {
         ((void (*)(id, SEL))orig_endEncoding)(self, _cmd);
     }
 
-    if ((__bridge void *)self == g_activeDepthEncoder && g_activeCmdBuf && g_activeDepthTex) {
-        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)g_activeCmdBuf;
-        id<MTLTexture> dTex = g_activeDepthTex;
-        g_activeDepthEncoder = NULL;
-        g_activeDepthTex = nil;
+    id<MTLCommandBuffer> cmdBuf = nil;
+    id<MTLTexture> dTex = nil;
 
-        NSUInteger dw = dTex.width;
-        NSUInteger dh = dTex.height;
-        MTLPixelFormat dfmt = dTex.pixelFormat;
+    os_unfair_lock_lock(&g_depthLock);
+    if ((uintptr_t)self == g_activeDepthEncoderPtr && g_activeCmdBufPtr != 0 && g_activeDepthTex != nil) {
+        cmdBuf = (__bridge id<MTLCommandBuffer>)(void *)g_activeCmdBufPtr;
+        dTex   = g_activeDepthTex;
+        g_activeDepthEncoderPtr = 0;
+        g_activeCmdBufPtr       = 0;
+        g_activeDepthTex        = nil;
+    }
+    os_unfair_lock_unlock(&g_depthLock);
 
-        Class tdCls = objc_getClass("MTLTextureDescriptor");
-        if (tdCls && cmdBuf.device && dw >= 320 && dh >= 240) {
-            if (!g_mtlDepthCopyTex || g_mtlDepthCopyTex.width != dw || g_mtlDepthCopyTex.height != dh || g_mtlDepthFormat != dfmt) {
-                MTLTextureDescriptor *dtd = [tdCls texture2DDescriptorWithPixelFormat:dfmt width:dw height:dh mipmapped:NO];
-                dtd.usage = MTLTextureUsageShaderRead;
-                dtd.storageMode = MTLStorageModePrivate;
-                g_mtlDepthCopyTex = [cmdBuf.device newTextureWithDescriptor:dtd];
-                g_mtlDepthFormat = dfmt;
+    if (!cmdBuf || !dTex || dTex.storageMode == MTLStorageModeMemoryless) return;
+
+    NSUInteger dw = dTex.width;
+    NSUInteger dh = dTex.height;
+    MTLPixelFormat dfmt = dTex.pixelFormat;
+    if (!IsSupportedDepthFormat(dfmt) || dw < 320 || dh < 240) return;
+
+    Class tdCls = objc_getClass("MTLTextureDescriptor");
+    if (!tdCls || !cmdBuf.device) return;
+
+    os_unfair_lock_lock(&g_depthLock);
+    if (!g_mtlDepthCopyTex || g_mtlDepthCopyTex.width != dw || g_mtlDepthCopyTex.height != dh || g_mtlDepthFormat != dfmt) {
+        MTLTextureDescriptor *dtd = [tdCls texture2DDescriptorWithPixelFormat:dfmt width:dw height:dh mipmapped:NO];
+        dtd.usage = MTLTextureUsageShaderRead;
+        dtd.storageMode = MTLStorageModePrivate;
+        g_mtlDepthCopyTex = [cmdBuf.device newTextureWithDescriptor:dtd];
+        g_mtlDepthFormat  = dfmt;
+
+        if (g_mtlDepthCopyTex) {
+            if (dfmt == MTLPixelFormatDepth32Float_Stencil8) {
+                g_mtlDepthViewTex = [g_mtlDepthCopyTex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float];
+            } else {
+                g_mtlDepthViewTex = g_mtlDepthCopyTex;
             }
-            if (g_mtlDepthCopyTex) {
-                id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-                if (blit) {
-                    [blit copyFromTexture:dTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(dw, dh, 1) toTexture:g_mtlDepthCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                    [blit endEncoding];
-                    g_depthW = (int)dw;
-                    g_depthH = (int)dh;
-                    g_hasValidDepth = true;
-                }
-            }
+        } else {
+            g_mtlDepthViewTex = nil;
         }
     }
+
+    if (g_mtlDepthCopyTex && g_mtlDepthViewTex) {
+        id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+        if (blit) {
+            [blit copyFromTexture:dTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(dw, dh, 1) toTexture:g_mtlDepthCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            g_depthW = (int)dw;
+            g_depthH = (int)dh;
+            g_hasValidDepth = true;
+        }
+    }
+    os_unfair_lock_unlock(&g_depthLock);
 }
 
 static id hooked_renderCommandEncoderWithDescriptor(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
@@ -647,14 +693,18 @@ static id hooked_renderCommandEncoderWithDescriptor(id self, SEL _cmd, MTLRender
     if (g_shaderEnabled && g_aoIntensity > 0.01f && descriptor && descriptor.depthAttachment) {
         dTex = descriptor.depthAttachment.texture;
         id<MTLTexture> cTex = descriptor.colorAttachments[0].texture;
-        if (dTex && cTex && dTex.textureType == MTLTextureType2D && dTex.sampleCount == 1) {
-            NSUInteger minW = (g_lastW > 0) ? (NSUInteger)(g_lastW / 2) : 320;
-            NSUInteger minH = (g_lastH > 0) ? (NSUInteger)(g_lastH / 2) : 240;
-            if (dTex.width >= minW && dTex.height >= minH) {
-                if (descriptor.depthAttachment.storeAction == MTLStoreActionDontCare) {
-                    descriptor.depthAttachment.storeAction = MTLStoreActionStore;
+        if (dTex && cTex && dTex.textureType == MTLTextureType2D && dTex.sampleCount == 1 && IsSupportedDepthFormat(dTex.pixelFormat)) {
+            if (dTex.storageMode == MTLStorageModeMemoryless) {
+                g_memorylessSkipped = true;
+            } else {
+                NSUInteger minW = (g_lastW > 0) ? (NSUInteger)(g_lastW / 2) : 320;
+                NSUInteger minH = (g_lastH > 0) ? (NSUInteger)(g_lastH / 2) : 240;
+                if (dTex.width >= minW && dTex.height >= minH) {
+                    if (descriptor.depthAttachment.storeAction == MTLStoreActionDontCare) {
+                        descriptor.depthAttachment.storeAction = MTLStoreActionStore;
+                    }
+                    captureDepth = true;
                 }
-                captureDepth = true;
             }
         }
     }
@@ -665,6 +715,7 @@ static id hooked_renderCommandEncoderWithDescriptor(id self, SEL _cmd, MTLRender
     }
 
     if (captureDepth && encoder) {
+        os_unfair_lock_lock(&g_depthLock);
         if (!orig_endEncoding) {
             Class encCls = [encoder class];
             if (encCls) {
@@ -675,9 +726,10 @@ static id hooked_renderCommandEncoderWithDescriptor(id self, SEL _cmd, MTLRender
                 }
             }
         }
-        g_activeCmdBuf       = (__bridge void *)self;
-        g_activeDepthEncoder = (__bridge void *)encoder;
-        g_activeDepthTex     = dTex;
+        g_activeCmdBufPtr       = (uintptr_t)self;
+        g_activeDepthEncoderPtr = (uintptr_t)encoder;
+        g_activeDepthTex        = dTex;
+        os_unfair_lock_unlock(&g_depthLock);
     }
 
     return encoder;
