@@ -10,8 +10,8 @@
 // State & Uniforms
 // ============================================================================
 static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 1.35f;
-static float g_aoRadius         = 1.05f;
+static float g_aoIntensity      = 1.25f;
+static float g_aoRadius         = 0.95f;
 static float g_bloomIntensity   = 0.45f;
 static float g_gradingIntensity = 0.80f;
 static float g_saturation       = 1.08f;
@@ -59,7 +59,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (ENB Dual-Scale Occlusion + Post-Process Aman di Present)
+// Metal Shader (ENB Dual-Scale Occlusion + Anti-Halo Silhouette Rejection)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -110,19 +110,19 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
-// Deteksi garis tipis 1-piksel (teks chat, radar, ikon HUD) agar HUD tidak terpengaruh
+// Deteksi garis tipis 1-piksel (teks chat, radar, ikon HUD, kabel tipis)
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
     half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    bool horzLine = (abs(nL - cLuma) > 0.56h && abs(nR - cLuma) > 0.56h);
-    bool vertLine = (abs(nD - cLuma) > 0.56h && abs(nU - cLuma) > 0.56h);
+    bool horzLine = (abs(nL - cLuma) > 0.52h && abs(nR - cLuma) > 0.52h);
+    bool vertLine = (abs(nD - cLuma) > 0.52h && abs(nU - cLuma) > 0.52h);
     half maxJump = max(max(abs(nL - cLuma), abs(nR - cLuma)), max(abs(nD - cLuma), abs(nU - cLuma)));
-    return (horzLine || vertLine || maxJump > 0.74h);
+    return (horzLine || vertLine || maxJump > 0.72h);
 }
 
-// PASS 1: ENB-Style Dual-Scale Ambient Occlusion (24-Sample Contact + Broad Cavity)
+// PASS 1: ENB-Style Dual-Scale Ambient Occlusion dengan Anti-Halo Rejection
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -137,11 +137,17 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
 
-    float scale = max(u.resY, 1.0) / 1080.0;
-    float tightRadius = max(3.5, u.aoRadius * 8.5 * scale);
-    float wideRadius  = max(12.0, u.aoRadius * 34.0 * scale);
+    // Permukaan sangat terang (langit, kaus putih, pantulan matahari) tidak diberi bayangan kotor
+    half brightSurfaceFade = 1.0h - smoothstep(0.56h, 0.78h, centerLuma);
+    if (brightSurfaceFade <= 0.01h) {
+        return half4(0.0h, centerLuma, isHUD, 1.0h);
+    }
 
-    half normFactor = 1.0h / max(centerLuma + 0.11h, 0.16h);
+    float scale = max(u.resY, 1.0) / 1080.0;
+    float tightRadius = max(3.0, u.aoRadius * 7.5 * scale);
+    float wideRadius  = max(10.0, u.aoRadius * 28.0 * scale);
+
+    half normFactor = 1.0h / max(centerLuma + 0.13h, 0.18h);
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
 
     half contactAO = 0.0h;
@@ -159,28 +165,36 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
         half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
 
-        half diff = (sLuma - centerLuma) * normFactor;
-        if (diff > 0.015h) {
+        // Cegah langit terang (luma > 0.65) menimbulkan bayangan halo pada karakter/kabel
+        half nonSkyWeight = 1.0h - smoothstep(0.62h, 0.80h, sLuma);
+
+        half rawJump = sLuma - centerLuma;
+        half diff = rawJump * normFactor;
+
+        if (diff > 0.015h && nonSkyWeight > 0.01h) {
+            // Tolak lompatan kontras ekstrem (batas tepi objek vs latar belakang)
+            half edgeReject = 1.0h - smoothstep(0.32h, 0.55h, rawJump);
+
             if (i < 12) {
-                half w = smoothstep(0.015h, 0.42h, diff);
+                half w = smoothstep(0.015h, 0.36h, diff) * nonSkyWeight * edgeReject;
                 contactAO += w * half(1.0 - 0.35 * r);
             } else {
-                half w = smoothstep(0.020h, 0.55h, diff) * (1.0h - smoothstep(0.85h, 1.65h, diff));
+                half w = smoothstep(0.020h, 0.45h, diff) * nonSkyWeight * edgeReject;
                 broadAO += w * half(1.0 - 0.45 * r);
             }
         }
-        brightNeighbors += smoothstep(0.58h, 0.85h, sLuma);
+        brightNeighbors += smoothstep(0.60h, 0.84h, sLuma);
     }
 
     contactAO /= 12.0h;
     broadAO   /= 12.0h;
 
-    half rawAO = contactAO * 0.72h + broadAO * 0.68h;
-    half shapedAO = pow(saturate(rawAO), 0.86h) * half(u.aoIntensity * 1.55);
+    half rawAO = contactAO * 0.78h + broadAO * 0.66h;
+    half shapedAO = pow(saturate(rawAO), 0.86h) * half(u.aoIntensity * 1.62) * brightSurfaceFade;
 
-    // Lindungi area langit terang di bagian atas layar tanpa memotong bangunan/mobil
+    // Redam area sekitar langit terang di bagian atas/tengah layar
     half avgBright = brightNeighbors / 24.0h;
-    half skySuppress = 1.0h - (smoothstep(0.55h, 0.85h, avgBright) * (1.0h - smoothstep(0.08h, 0.42h, half(uv.y))));
+    half skySuppress = 1.0h - smoothstep(0.30h, 0.62h, avgBright);
     half topEdgeFade = smoothstep(0.015h, 0.08h, half(uv.y));
 
     half occlusion = clamp(shapedAO * skySuppress * topEdgeFade, 0.0h, 0.84h);
@@ -251,18 +265,20 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // 2. 9-Tap Bilateral ENB Ambient Occlusion
+    // 2. 9-Tap Luma-Locked Bilateral ENB Ambient Occlusion (Mencegah halo bleed)
     if (useAO) {
         constexpr float2 o8[8] = {
-            float2( 2.2,  0.0), float2(-2.2,  0.0), float2( 0.0,  2.2), float2( 0.0, -2.2),
-            float2( 1.8,  1.8), float2(-1.8,  1.8), float2( 1.8, -1.8), float2(-1.8, -1.8)
+            float2( 2.0,  0.0), float2(-2.0,  0.0), float2( 0.0,  2.0), float2( 0.0, -2.0),
+            float2( 1.5,  1.5), float2(-1.5,  1.5), float2( 1.5, -1.5), float2(-1.5, -1.5)
         };
-        half ao = aoC.r * 1.5h;
-        half wsum = 1.5h;
+        half centerLock = exp(-max(0.0h, abs(aoC.g - baseLuma) - 0.025h) * 34.0h);
+        half ao = aoC.r * centerLock * 1.6h;
+        half wsum = 1.6h;
         for (int i = 0; i < 8; i++) {
             half4 a = aoTex.sample(s, clamp(uv + o8[i] * texel, float2(0.002), float2(0.998)));
             half spatialW = (i < 4) ? 1.0h : 0.75h;
-            half w = (a.b > 0.35h) ? 0.0h : (exp(-abs(a.g - aoC.g) * 16.0h) * spatialW);
+            half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.025h);
+            half w = (a.b > 0.35h) ? 0.0h : (exp(-lumaDiff * 34.0h) * spatialW);
             ao += a.r * w;
             wsum += w;
         }
@@ -465,12 +481,12 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [compEnc endEncoding];
 
         g_drawnFrames++;
-        snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "Metal ENB-AO (Safe)" : "Ringan (1-Pass)");
+        snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "Metal ENB-AO (Anti-Halo)" : "Ringan (1-Pass)");
     }
 }
 
 // ============================================================================
-// C Exports & Present Drawable Hooks (100% Aman untuk AppleMetalGLRenderer)
+// C Exports & Present Drawable Hooks (Aman untuk AppleMetalGLRenderer)
 // ============================================================================
 extern "C" {
     __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)    { g_shaderEnabled = enabled; }
