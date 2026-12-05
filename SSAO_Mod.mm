@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <math.h>
+#include <time.h>
 
 static bool g_shaderEnabled = false;
 static float g_aoIntensity = 1.20f;
@@ -425,7 +426,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     u.vignette = g_vignette;
     u.sharpness = g_sharpness;
     u.tonemap = g_tonemap;
-    u.timeSec = (float)fmod(CACurrentMediaTime(), 1000.0);
+    u.timeSec = (float)fmod((double)clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9, 1000.0);
     u.horizon = g_horizon;
     u.reflection = g_reflection;
     u.gloss = g_gloss;
