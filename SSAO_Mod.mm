@@ -78,7 +78,6 @@ static NSString* const kMetalShaderSource =
     @"    float3 col = base.rgb;\n"
     @"    float centerLuma = getLuma(col);\n"
     @"    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));\n"
-    @"    // Deteksi tepi tajam teks HUD/Chat/Radar agar tidak ikut gelap\n"
     @"    float nL = getLuma(colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb);\n"
     @"    float nR = getLuma(colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb);\n"
     @"    float nD = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);\n"
@@ -86,7 +85,6 @@ static NSString* const kMetalShaderSource =
     @"    float sharpEdge = max(max(abs(nL - centerLuma), abs(nR - centerLuma)), max(abs(nD - centerLuma), abs(nU - centerLuma)));\n"
     @"    bool isHUD = (sharpEdge > 0.52);\n"
     @"    bool isSky = (centerLuma > 0.64 && uv.y < 0.44);\n"
-    @"    // 1. AMBIENT SHADOW (16-Sample Multi-Scale SSAO & Contact AO)\n"
     @"    if (!isHUD && !isSky && u.aoIntensity > 0.01) {\n"
     @"        float2 poisson[16] = {\n"
     @"            float2(-0.326, -0.406), float2(-0.840, -0.074),\n"
@@ -119,7 +117,6 @@ static NSString* const kMetalShaderSource =
     @"        col *= (1.0 - occlusion);\n"
     @"        col = mix(col, col * float3(0.92, 0.96, 1.04), occlusion * 0.45);\n"
     @"    }\n"
-    @"    // 2. BLOOM (Soft Highlight Glow)\n"
     @"    if (!isHUD && u.bloomIntensity > 0.01) {\n"
     @"        float2 dirs[8] = {\n"
     @"            float2(-1.0, 0.0), float2(1.0, 0.0), float2(0.0, -1.0), float2(0.0, 1.0),\n"
@@ -136,19 +133,15 @@ static NSString* const kMetalShaderSource =
     @"        bloomSum /= 8.0;\n"
     @"        col += bloomSum * u.bloomIntensity * 0.55;\n"
     @"    }\n"
-    @"    // 3. COLOR GRADING (Filmic Contrast, Vibrance & Warm/Cool Tone)\n"
     @"    if (!isHUD && u.gradingIntensity > 0.01) {\n"
     @"        float g = clamp(u.gradingIntensity, 0.0, 2.0);\n"
-    @"        // S-Curve kontras lembut\n"
     @"        float3 contrasted = clamp((col - 0.5) * (1.0 + 0.16 * g) + 0.5, 0.0, 1.0);\n"
-    @"        // Vibrance cerdas (meningkatkan warna redup tanpa merusak warna kulit)\n"
     @"        float maxC = max(contrasted.r, max(contrasted.g, contrasted.b));\n"
     @"        float minC = min(contrasted.r, min(contrasted.g, contrasted.b));\n"
     @"        float sat = maxC - minC;\n"
     @"        float luma = getLuma(contrasted);\n"
     @"        float vib = (1.0 - sat) * 0.38 * g;\n"
     @"        float3 graded = mix(float3(luma), contrasted, 1.0 + vib);\n"
-    @"        // Split toning: bayangan sejuk, cahaya hangat keemasan\n"
     @"        float3 shadows = float3(0.96, 0.99, 1.04);\n"
     @"        float3 highlights = float3(1.04, 1.01, 0.95);\n"
     @"        graded *= mix(shadows, highlights, smoothstep(0.2, 0.8, luma));\n"
@@ -171,7 +164,9 @@ static bool SetupMetalPipeline(id<MTLDevice> device, MTLPixelFormat format, NSUI
         id<MTLFunction> fs = [lib newFunctionWithName:@"fs_main"];
         if (!vs || !fs) return false;
 
-        MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+        Class descCls = objc_getClass("MTLRenderPipelineDescriptor");
+        if (!descCls) return false;
+        MTLRenderPipelineDescriptor *desc = (MTLRenderPipelineDescriptor *)[[descCls alloc] init];
         desc.vertexFunction = vs;
         desc.fragmentFunction = fs;
         desc.colorAttachments[0].pixelFormat = format;
@@ -185,10 +180,12 @@ static bool SetupMetalPipeline(id<MTLDevice> device, MTLPixelFormat format, NSUI
     }
 
     if (!g_mtlCopyTex || g_mtlW != w || g_mtlH != h || g_mtlCopyTex.pixelFormat != format) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                                                                      width:w
-                                                                                     height:h
-                                                                                  mipmapped:NO];
+        Class tdCls = objc_getClass("MTLTextureDescriptor");
+        if (!tdCls) return false;
+        MTLTextureDescriptor *td = [tdCls texture2DDescriptorWithPixelFormat:format
+                                                                       width:w
+                                                                      height:h
+                                                                   mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         g_mtlCopyTex = [device newTextureWithDescriptor:td];
@@ -213,7 +210,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
     if (!SetupMetalPipeline(cmdBuf.device, targetTex.pixelFormat, w, h)) return;
 
-    // 1. Salin frame layar dari targetTex ke g_mtlCopyTex
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
     if (!blit) return;
     [blit copyFromTexture:targetTex
@@ -227,8 +223,9 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
 
-    // 2. Render Ambient Shadow + Bloom + Color Grading kembali ke targetTex
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    Class rpdCls = objc_getClass("MTLRenderPassDescriptor");
+    if (!rpdCls) return;
+    MTLRenderPassDescriptor *rpd = [rpdCls renderPassDescriptor];
     rpd.colorAttachments[0].texture = targetTex;
     rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
