@@ -10,8 +10,8 @@
 // State & Uniforms
 // ============================================================================
 static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 0.85f;
-static float g_aoRadius         = 0.80f;
+static float g_aoIntensity      = 1.15f;
+static float g_aoRadius         = 1.00f;
 static float g_colorMod1        = 0.55f;
 static float g_colorMod2        = 0.45f;
 static float g_gradingIntensity = 0.50f;
@@ -52,7 +52,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (Soft MXAO + ReShade ColorMod 1 & ColorMod 2)
+// Metal Shader (ReShade-Style MXAO + ColorMod 1 & ColorMod 2)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -99,19 +99,19 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
-// Deteksi garis tipis 1-piksel (teks chat, radar, ikon HUD, kabel tipis)
+// Deteksi garis tipis 1-piksel (teks chat, radar, ikon HUD)
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
     half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    bool horzLine = (abs(nL - cLuma) > 0.52h && abs(nR - cLuma) > 0.52h);
-    bool vertLine = (abs(nD - cLuma) > 0.52h && abs(nU - cLuma) > 0.52h);
+    bool horzLine = (abs(nL - cLuma) > 0.54h && abs(nR - cLuma) > 0.54h);
+    bool vertLine = (abs(nD - cLuma) > 0.54h && abs(nU - cLuma) > 0.54h);
     half maxJump = max(max(abs(nL - cLuma), abs(nR - cLuma)), max(abs(nD - cLuma), abs(nU - cLuma)));
-    return (horzLine || vertLine || maxJump > 0.72h);
+    return (horzLine || vertLine || maxJump > 0.74h);
 }
 
-// PASS 1: Soft MXAO (Halus, Natural & Bebas Bercak Jalan)
+// PASS 1: ReShade-Style MXAO (3-Ring Micro-Crevice, Contact & Ambient Occlusion)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -126,68 +126,84 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
 
-    // Permukaan terang (langit, pantulan, baju putih) tetap bersih tanpa bayangan kotor
-    half brightSurfaceFade = 1.0h - smoothstep(0.50h, 0.72h, centerLuma);
-    if (brightSurfaceFade <= 0.01h) {
+    // Hanya tolak area langit murni di bagian atas layar, permukaan terang tetap menerima MXAO
+    bool inUpperHalf = (uv.y < 0.52);
+    if (inUpperHalf && centerLuma > 0.78h) {
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
 
     float scale = max(u.resY, 1.0) / 1080.0;
-    float tightRadius = max(2.5, u.aoRadius * 5.5 * scale);
-    float wideRadius  = max(7.0, u.aoRadius * 18.0 * scale);
+    float rMicro   = max(2.2, u.aoRadius * 5.0 * scale);   // Celah bodi, lipatan, pinggir trotoar
+    float rContact = max(6.5, u.aoRadius * 15.5 * scale);  // Kolong mobil, ban, sepatu
+    float rAmbient = max(14.0, u.aoRadius * 30.0 * scale); // Sudut bangunan, bawah jembatan
 
-    half normFactor = 1.0h / max(centerLuma + 0.18h, 0.24h);
+    half normFactor = 1.0h / max(centerLuma + 0.14h, 0.20h);
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
 
+    half microAO   = 0.0h;
     half contactAO = 0.0h;
-    half broadAO   = 0.0h;
-    half brightNeighbors = 0.0h;
+    half ambientAO = 0.0h;
+    half skySamples = 0.0h;
 
     for (int i = 0; i < 24; i++) {
         float fi = float(i);
-        float t = (fi + 0.5) / 24.0;
-        float r = sqrt(t);
         float th = fi * 2.3999632 + angle0;
         float2 dir = float2(cos(th), sin(th));
 
-        float rad = (i < 12) ? (tightRadius * (r * 1.414)) : (wideRadius * r);
+        float rad = 0.0;
+        float ringNorm = 0.0;
+        if (i < 8) {
+            ringNorm = (fi + 0.5) / 8.0;
+            rad = rMicro * sqrt(ringNorm);
+        } else if (i < 18) {
+            ringNorm = (fi - 8.0 + 0.5) / 10.0;
+            rad = mix(rMicro, rContact, sqrt(ringNorm));
+        } else {
+            ringNorm = (fi - 18.0 + 0.5) / 6.0;
+            rad = mix(rContact, rAmbient, sqrt(ringNorm));
+        }
+
         float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
         half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
 
-        half nonSkyWeight = 1.0h - smoothstep(0.60h, 0.78h, sLuma);
-        half rawJump = sLuma - centerLuma;
-        half diff = rawJump * normFactor;
+        // Tandai sampel langit terang di paruh atas agar siluet kepala/kabel tidak ber-halo
+        half isSkyNeighbor = (sUV.y < 0.52) ? smoothstep(0.72h, 0.86h, sLuma) : smoothstep(0.86h, 0.96h, sLuma);
+        skySamples += isSkyNeighbor;
 
-        // Ambang batas 0.042 mencegah tekstur aspal/rumput menimbulkan bercak hitam
-        if (diff > 0.042h && nonSkyWeight > 0.01h) {
-            half edgeReject = 1.0h - smoothstep(0.30h, 0.52h, rawJump);
-            if (i < 12) {
-                half w = smoothstep(0.042h, 0.42h, diff) * nonSkyWeight * edgeReject;
-                contactAO += w * half(1.0 - 0.40 * r);
+        half diff = (sLuma - centerLuma) * normFactor;
+        if (diff > 0.018h && isSkyNeighbor < 0.85h) {
+            half validW = 1.0h - isSkyNeighbor;
+            if (i < 8) {
+                half w = smoothstep(0.018h, 0.34h, diff) * validW;
+                microAO += w * half(1.0 - 0.25 * ringNorm);
+            } else if (i < 18) {
+                half w = smoothstep(0.022h, 0.42h, diff) * validW;
+                contactAO += w * half(1.0 - 0.35 * ringNorm);
             } else {
-                half w = smoothstep(0.048h, 0.50h, diff) * nonSkyWeight * edgeReject;
-                broadAO += w * half(1.0 - 0.55 * r);
+                half w = smoothstep(0.030h, 0.50h, diff) * validW;
+                ambientAO += w * half(1.0 - 0.50 * ringNorm);
             }
         }
-        brightNeighbors += smoothstep(0.58h, 0.82h, sLuma);
     }
 
-    contactAO /= 12.0h;
-    broadAO   /= 12.0h;
+    microAO   /= 8.0h;
+    contactAO /= 10.0h;
+    ambientAO /= 6.0h;
 
-    half rawAO = contactAO * 0.65h + broadAO * 0.50h;
-    // Kurva halus (exponent 1.25) meredam noise ringan dan menjaga bayangan tetap lembut
-    half shapedAO = pow(saturate(rawAO), 1.25h) * half(u.aoIntensity * 1.15) * brightSurfaceFade;
+    // Kombinasi khas ReShade MXAO: tajam di titik kontak, lembut di area luas
+    half rawAO = microAO * 0.58h + contactAO * 0.62h + ambientAO * 0.38h;
+    half shapedAO = pow(saturate(rawAO), 0.80h) * half(u.aoIntensity * 1.48);
 
-    half avgBright = brightNeighbors / 24.0h;
-    half skySuppress = 1.0h - smoothstep(0.28h, 0.58h, avgBright);
-    half topEdgeFade = smoothstep(0.02h, 0.10h, half(uv.y));
+    // Redam hanya jika mayoritas sampel di sekitar piksel adalah langit terang
+    half skyRatio = skySamples / 24.0h;
+    half skyGuard = 1.0h - smoothstep(0.32h, 0.62h, skyRatio);
+    half topEdgeFade = smoothstep(0.015h, 0.07h, half(uv.y));
 
-    half occlusion = clamp(shapedAO * skySuppress * topEdgeFade, 0.0h, 0.58h);
+    half occlusion = clamp(shapedAO * skyGuard * topEdgeFade, 0.0h, 0.78h);
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama (Soft MXAO + ReShade ColorMod 1 & 2 + Post-Process)
+// PASS 2: Komposit Utama (ReShade MXAO + ColorMod 1 & 2 + Post-Process)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -215,27 +231,27 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 1. Soft MXAO dengan 9-Tap Luma-Locked Bilateral Blur
+    // 1. ReShade MXAO dengan 9-Tap Edge-Preserving Bilateral Blur
     if (useAO) {
         constexpr float2 o8[8] = {
-            float2( 2.8,  0.0), float2(-2.8,  0.0), float2( 0.0,  2.8), float2( 0.0, -2.8),
-            float2( 2.1,  2.1), float2(-2.1,  2.1), float2( 2.1, -2.1), float2(-2.1, -2.1)
+            float2( 1.8,  0.0), float2(-1.8,  0.0), float2( 0.0,  1.8), float2( 0.0, -1.8),
+            float2( 1.4,  1.4), float2(-1.4,  1.4), float2( 1.4, -1.4), float2(-1.4, -1.4)
         };
-        half centerLock = exp(-max(0.0h, abs(aoC.g - baseLuma) - 0.03h) * 28.0h);
-        half ao = aoC.r * centerLock * 1.4h;
-        half wsum = 1.4h;
+        half ao = aoC.r * 1.6h;
+        half wsum = 1.6h;
         for (int i = 0; i < 8; i++) {
             half4 a = aoTex.sample(s, clamp(uv + o8[i] * texel, float2(0.002), float2(0.998)));
-            half spatialW = (i < 4) ? 1.0h : 0.80h;
-            half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.03h);
-            half w = (a.b > 0.35h) ? 0.0h : (exp(-lumaDiff * 28.0h) * spatialW);
+            half spatialW = (i < 4) ? 1.0h : 0.75h;
+            half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.025h);
+            half w = (a.b > 0.35h) ? 0.0h : (exp(-lumaDiff * 22.0h) * spatialW);
             ao += a.r * w;
             wsum += w;
         }
         half finalAO = saturate(ao / wsum);
-        half aoDarken = 1.0h - finalAO * 0.78h;
-        half3 shadowRich = pow(max(col, half3(0.0001h)), half3(1.0h + finalAO * 0.15h));
-        col = mix(col, shadowRich, saturate(finalAO * 0.85h)) * aoDarken;
+        // Penerapan bayangan ala ReShade MXAO (gelap pekat di kontak, menjaga saturasi warna)
+        half aoDarken = pow(max(1.0h - finalAO, 0.12h), 1.18h);
+        half3 shadowRich = pow(max(col, half3(0.0001h)), half3(1.0h + finalAO * 0.28h));
+        col = mix(col, shadowRich, saturate(finalAO * 1.05h)) * aoDarken;
     }
 
     // 2. Adaptive Sharpen
@@ -255,10 +271,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     if (u.colorMod1 > 0.01) {
         half k1 = half(u.colorMod1);
         half l1 = getLuma(col);
-        // S-curve halus khas ColorMod.fx untuk memperdalam midtone tanpa menggelapkan detail
         half3 sCurve = col * col * (3.0h - 2.0h * col);
         half3 contrasted = mix(col, sCurve, saturate(0.26h * k1));
-        // Split tone: bayangan sejuk lembut, highlight hangat keemasan
         half3 balance = mix(half3(0.955h, 0.985h, 1.045h), half3(1.045h, 1.012h, 0.950h), smoothstep(0.20h, 0.80h, l1));
         contrasted *= mix(half3(1.0h), balance, saturate(0.65h * k1));
         contrasted *= (1.0h + 0.04h * k1);
@@ -272,10 +286,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half maxC = max(col.r, max(col.g, col.b));
         half minC = min(col.r, min(col.g, col.b));
         half satAmt = maxC - minC;
-        // Vibrance: mengangkat warna redup secara selektif tanpa membuat warna cerah pecah
         half vibBoost = (1.0h - satAmt) * (0.48h * k2);
         col = mix(half3(l2), col, 1.0h + vibBoost);
-        // Pemisahan warna filmis khas ColorMod 2
         half3 filmShift = half3(
             col.r + (col.r - l2) * 0.08h * k2,
             col.g + (col.g - l2) * 0.04h * k2,
@@ -433,7 +445,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [compEnc endEncoding];
 
         g_drawnFrames++;
-        snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "Soft MXAO + ColorMod" : "ColorMod (1-Pass)");
+        snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "ReShade MXAO + ColorMod" : "ColorMod (1-Pass)");
     }
 }
 
