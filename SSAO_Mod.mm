@@ -11,13 +11,12 @@
 static bool g_shaderEnabled = false;
 static float g_aoIntensity = 1.20f;
 static float g_aoRadius = 0.95f;
-static float g_bloomIntensity = 0.45f;
-static float g_gradingIntensity = 0.80f;
-// Parameter baru
-static float g_saturation = 1.10f;
-static float g_vignette = 0.25f;
-static float g_sharpness = 0.30f;
-static float g_tonemap = 0.35f;
+static float g_bloomIntensity = 0.55f;
+static float g_gradingIntensity = 0.90f;
+static float g_saturation = 1.20f;
+static float g_vignette = 0.20f;
+static float g_sharpness = 0.40f;
+static float g_tonemap = 0.50f;
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -26,7 +25,6 @@ static int g_lastH = 0;
 static char g_statusStr[64] = "Siap";
 static char g_debugBuffer[512] = "";
 
-// HARUS sama persis dengan struct Uniforms di shader (12 float = 48 byte)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -51,7 +49,6 @@ static id<MTLTexture> g_mtlAOTex = nil;
 static NSUInteger g_mtlW = 0;
 static NSUInteger g_mtlH = 0;
 
-// Shader memakai raw string C++ supaya tidak perlu escape per baris.
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
@@ -100,7 +97,7 @@ inline float3 acesFilm(float3 x) {
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
-// PASS 1: AO berbasis luminance (16 sample spiral)
+// PASS 1: Ambient Occlusion berbasis luminance
 fragment float4 fs_ao_pass(VertexOut in [[stage_in]],
                            texture2d<float> colorTex [[texture(0)]],
                            constant Uniforms& u [[buffer(0)]]) {
@@ -146,7 +143,7 @@ fragment float4 fs_ao_pass(VertexOut in [[stage_in]],
     return float4(occlusion, centerLuma, isHUD, 1.0);
 }
 
-// PASS 2: komposit (AO blur, sharpen, bloom, tonemap, grading, saturasi, vignette)
+// PASS 2: Komposit Grafis (Refleksi Air Laut, Sharpen, Bloom, Tonemap, Grading, Saturasi)
 fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
                                   texture2d<float> colorTex [[texture(0)]],
                                   texture2d<float> aoTex [[texture(1)]],
@@ -163,7 +160,18 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
     float3 src = base.rgb;
     float3 col = src;
 
-    // AO + blur bilateral kecil (AO texture setengah resolusi, jadi offset 3 texel penuh)
+    // Deteksi & Peningkatan Permukaan Air Laut (Water Surface Reflection & Clarity)
+    float lumaBase = getLuma(src);
+    bool isWater = (src.b > src.r * 1.15 && src.b > 0.25 && uv.y > 0.40);
+    if (isWater) {
+        // Efek pantulan gelombang lembut dan kejernihan air ala gambar referensi
+        float2 waterUV = clamp(uv + float2(0.0, 0.004 * sin(uv.x * 40.0 + u.resX)), float2(0.001), float2(0.999));
+        float3 waterRefl = colorTex.sample(s, waterUV).rgb;
+        col = mix(col, waterRefl * float3(0.9, 1.05, 1.15), 0.35);
+        col += float3(0.0, 0.05, 0.12) * smoothstep(0.4, 0.9, uv.y);
+    }
+
+    // Ambient Occlusion
     if (u.aoIntensity > 0.01) {
         float2 o4[4] = { float2(3.0, 0.0), float2(-3.0, 0.0), float2(0.0, 3.0), float2(0.0, -3.0) };
         float ao = aoC.r;
@@ -177,60 +185,60 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= (1.0 - ao / wsum);
     }
 
-    // Sharpen adaptif
+    // Sharpening tajam untuk detail objek & kendaraan
     if (u.sharpness > 0.01) {
         float3 blur = 0.25 * (colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb +
                               colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
-        float3 detail = clamp(src - blur, -0.15, 0.15);
-        col += detail * u.sharpness * 0.9;
+        float3 detail = clamp(src - blur, -0.18, 0.18);
+        col += detail * u.sharpness * 1.1;
     }
 
-    // Bloom 16 tap (2 cincin x 8 arah)
+    // Bloom sinematik untuk pendaran cahaya terang
     if (u.bloomIntensity > 0.01) {
         float2 dirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
             float2( 0.7071,  0.7071), float2(-0.7071,  0.7071),
             float2( 0.7071, -0.7071), float2(-0.7071, -0.7071)
         };
-        float r1 = 5.0 * scale;
-        float r2 = 13.0 * scale;
+        float r1 = 6.0 * scale;
+        float r2 = 14.0 * scale;
         float3 acc = float3(0.0);
         for (int i = 0; i < 8; i++) {
             float3 c1 = colorTex.sample(s, clamp(uv + dirs[i] * r1 * texel, float2(0.002), float2(0.998))).rgb;
             float3 c2 = colorTex.sample(s, clamp(uv + dirs[i] * r2 * texel, float2(0.002), float2(0.998))).rgb;
-            acc += c1 * smoothstep(0.55, 0.95, getLuma(c1));
-            acc += c2 * smoothstep(0.55, 0.95, getLuma(c2)) * 0.8;
+            acc += c1 * smoothstep(0.50, 0.95, getLuma(c1));
+            acc += c2 * smoothstep(0.50, 0.95, getLuma(c2)) * 0.8;
         }
         float3 bloom = acc / 16.0;
-        col += bloom * u.bloomIntensity * 0.9;
+        col += bloom * u.bloomIntensity * 1.1;
     }
 
-    // Tonemap filmic
+    // Filmic Tonemapping
     if (u.tonemap > 0.01) {
-        col = mix(col, acesFilm(col * 1.08), saturate(u.tonemap));
+        col = mix(col, acesFilm(col * 1.12), saturate(u.tonemap));
     }
 
-    // Color grading
+    // Color Grading & Warm-Cool Balance
     if (u.gradingIntensity > 0.01) {
         float g = u.gradingIntensity;
-        float3 graded = (col - 0.5) * (1.0 + 0.18 * g) + 0.5;
+        float3 graded = (col - 0.5) * (1.0 + 0.22 * g) + 0.5;
         float l = getLuma(col);
-        float3 tint = mix(float3(0.96, 1.0, 1.05), float3(1.04, 1.0, 0.95), smoothstep(0.25, 0.75, l));
-        graded *= mix(float3(1.0), tint, saturate(0.5 * g));
-        col = mix(col, saturate(graded), saturate(g * 0.8));
+        float3 tint = mix(float3(0.95, 0.98, 1.08), float3(1.06, 1.01, 0.94), smoothstep(0.2, 0.8, l));
+        graded *= mix(float3(1.0), tint, saturate(0.6 * g));
+        col = mix(col, saturate(graded), saturate(g * 0.85));
     }
 
-    // Saturasi
+    // Saturasi warna yang kaya
     float lumaNow = getLuma(col);
     col = mix(float3(lumaNow), col, u.saturation);
 
-    // Vignette
+    // Vignette tipis di sudut layar
     if (u.vignette > 0.01) {
         float d = length((uv - 0.5) * 1.4142);
-        float v = smoothstep(0.35, 1.0, d);
-        col *= 1.0 - u.vignette * v * v * 0.7;
+        float v = smoothstep(0.40, 1.0, d);
+        col *= 1.0 - u.vignette * v * v * 0.6;
     }
 
     // Dither anti banding
@@ -360,7 +368,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc endEncoding];
 
     g_drawnFrames++;
-    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v9 Pro");
+    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v9 Pro+Water");
 }
 
 extern "C" {
@@ -369,7 +377,6 @@ extern "C" {
     __attribute__((visibility("default"))) void SetSSAORadius(float val) { g_aoRadius = val; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float val) { g_bloomIntensity = val; }
     __attribute__((visibility("default"))) void SetGradingIntensity(float val) { g_gradingIntensity = val; }
-    // Setter baru
     __attribute__((visibility("default"))) void SetSaturation(float val) { g_saturation = val; }
     __attribute__((visibility("default"))) void SetVignette(float val) { g_vignette = val; }
     __attribute__((visibility("default"))) void SetSharpness(float val) { g_sharpness = val; }
@@ -415,7 +422,7 @@ static void InitGraphicsHooks() {
                 Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
                 if (m2) { orig_presentDrawableAtTime = method_getImplementation(m2); method_setImplementation(m2, (IMP)hooked_presentDrawableAtTime); }
                 Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
-                if (m3) { orig_presentDrawableAfterMin = method_getImplementation(m3); method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMin); }
+                hif (m3) { orig_presentDrawableAfterMin = method_getImplementation(m3); method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMin); }
             }
         }
     }
