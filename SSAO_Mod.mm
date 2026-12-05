@@ -9,14 +9,14 @@
 #include <stdio.h>
 
 static bool g_shaderEnabled = false;
-static float g_aoIntensity = 1.20f;
-static float g_aoRadius = 0.95f;
-static float g_bloomIntensity = 0.55f;
+static float g_aoIntensity = 1.30f;
+static float g_aoRadius = 1.00f;
+static float g_bloomIntensity = 0.50f;
 static float g_gradingIntensity = 0.90f;
-static float g_saturation = 1.20f;
+static float g_saturation = 1.25f;
 static float g_vignette = 0.20f;
-static float g_sharpness = 0.40f;
-static float g_tonemap = 0.50f;
+static float g_sharpness = 0.45f;
+static float g_tonemap = 0.45f;
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -97,7 +97,6 @@ inline float3 acesFilm(float3 x) {
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
-// PASS 1: Ambient Occlusion berbasis luminance
 fragment float4 fs_ao_pass(VertexOut in [[stage_in]],
                            texture2d<float> colorTex [[texture(0)]],
                            constant Uniforms& u [[buffer(0)]]) {
@@ -138,12 +137,11 @@ fragment float4 fs_ao_pass(VertexOut in [[stage_in]],
         }
     }
     totalAO = (totalAO / 16.0) * u.aoIntensity * 1.3;
-    float horizonFade = smoothstep(0.12, 0.48, uv.y);
-    float occlusion = clamp(totalAO * horizonFade, 0.0, 0.75);
+    float horizonFade = smoothstep(0.12, 0.50, uv.y);
+    float occlusion = clamp(totalAO * horizonFade, 0.0, 0.80);
     return float4(occlusion, centerLuma, isHUD, 1.0);
 }
 
-// PASS 2: Komposit Grafis (Refleksi Air Laut, Sharpen, Bloom, Tonemap, Grading, Saturasi)
 fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
                                   texture2d<float> colorTex [[texture(0)]],
                                   texture2d<float> aoTex [[texture(1)]],
@@ -160,15 +158,6 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
     float3 src = base.rgb;
     float3 col = src;
 
-    // Deteksi & Peningkatan Permukaan Air Laut (Water Surface Reflection & Clarity)
-    bool isWater = (src.b > src.r * 1.15 && src.b > 0.25 && uv.y > 0.40);
-    if (isWater) {
-        float2 waterUV = clamp(uv + float2(0.0, 0.004 * sin(uv.x * 40.0 + u.resX)), float2(0.001), float2(0.999));
-        float3 waterRefl = colorTex.sample(s, waterUV).rgb;
-        col = mix(col, waterRefl * float3(0.9, 1.05, 1.15), 0.35);
-        col += float3(0.0, 0.05, 0.12) * smoothstep(0.4, 0.9, uv.y);
-    }
-
     // Ambient Occlusion
     if (u.aoIntensity > 0.01) {
         float2 o4[4] = { float2(3.0, 0.0), float2(-3.0, 0.0), float2(0.0, 3.0), float2(0.0, -3.0) };
@@ -183,17 +172,17 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= (1.0 - ao / wsum);
     }
 
-    // Sharpening tajam untuk detail objek & kendaraan
+    // Sharpening
     if (u.sharpness > 0.01) {
         float3 blur = 0.25 * (colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb +
                               colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
-        float3 detail = clamp(src - blur, -0.18, 0.18);
-        col += detail * u.sharpness * 1.1;
+        float3 detail = clamp(src - blur, -0.2, 0.2);
+        col += detail * u.sharpness * 1.2;
     }
 
-    // Bloom sinematik untuk pendaran cahaya terang
+    // Bloom
     if (u.bloomIntensity > 0.01) {
         float2 dirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
@@ -206,42 +195,40 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
         for (int i = 0; i < 8; i++) {
             float3 c1 = colorTex.sample(s, clamp(uv + dirs[i] * r1 * texel, float2(0.002), float2(0.998))).rgb;
             float3 c2 = colorTex.sample(s, clamp(uv + dirs[i] * r2 * texel, float2(0.002), float2(0.998))).rgb;
-            acc += c1 * smoothstep(0.50, 0.95, getLuma(c1));
-            acc += c2 * smoothstep(0.50, 0.95, getLuma(c2)) * 0.8;
+            acc += c1 * smoothstep(0.45, 0.95, getLuma(c1));
+            acc += c2 * smoothstep(0.45, 0.95, getLuma(c2)) * 0.8;
         }
         float3 bloom = acc / 16.0;
-        col += bloom * u.bloomIntensity * 1.1;
+        col += bloom * u.bloomIntensity * 1.2;
     }
 
-    // Filmic Tonemapping
+    // Tonemap
     if (u.tonemap > 0.01) {
-        col = mix(col, acesFilm(col * 1.12), saturate(u.tonemap));
+        col = mix(col, acesFilm(col * 1.15), saturate(u.tonemap));
     }
 
-    // Color Grading & Warm-Cool Balance
+    // Color Grading
     if (u.gradingIntensity > 0.01) {
         float g = u.gradingIntensity;
-        float3 graded = (col - 0.5) * (1.0 + 0.22 * g) + 0.5;
+        float3 graded = (col - 0.5) * (1.0 + 0.25 * g) + 0.5;
         float l = getLuma(col);
-        float3 tint = mix(float3(0.95, 0.98, 1.08), float3(1.06, 1.01, 0.94), smoothstep(0.2, 0.8, l));
-        graded *= mix(float3(1.0), tint, saturate(0.6 * g));
-        col = mix(col, saturate(graded), saturate(g * 0.85));
+        float3 tint = mix(float3(0.94, 0.97, 1.08), float3(1.08, 1.02, 0.93), smoothstep(0.15, 0.85, l));
+        graded *= mix(float3(1.0), tint, saturate(0.65 * g));
+        col = mix(col, saturate(graded), saturate(g * 0.9));
     }
 
-    // Saturasi warna yang kaya
+    // Saturasi
     float lumaNow = getLuma(col);
     col = mix(float3(lumaNow), col, u.saturation);
 
-    // Vignette tipis di sudut layar
+    // Vignette
     if (u.vignette > 0.01) {
         float d = length((uv - 0.5) * 1.4142);
-        float v = smoothstep(0.40, 1.0, d);
-        col *= 1.0 - u.vignette * v * v * 0.6;
+        float v = smoothstep(0.38, 1.0, d);
+        col *= 1.0 - u.vignette * v * v * 0.65;
     }
 
-    // Dither anti banding
     col += (ignNoise(in.position.xy + 17.0) - 0.5) / 255.0;
-
     return float4(saturate(col), base.a);
 }
 )METAL";
@@ -253,11 +240,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         NSError *err = nil;
         NSString *src = [NSString stringWithUTF8String:kMetalShaderCStr];
         id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-        if (!lib) {
-            snprintf(g_statusStr, sizeof(g_statusStr), "Shader gagal compile");
-            if (err) NSLog(@"[SSAO_Mod] Shader error: %@", err);
-            return false;
-        }
+        if (!lib) return false;
         id<MTLFunction> vs = [lib newFunctionWithName:@"vs_main"];
         id<MTLFunction> fsAO = [lib newFunctionWithName:@"fs_ao_pass"];
         id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_composite_pass"];
@@ -366,7 +349,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc endEncoding];
 
     g_drawnFrames++;
-    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v9 Pro+Water");
+    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v9.5 Pro");
 }
 
 extern "C" {
