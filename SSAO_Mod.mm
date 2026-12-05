@@ -161,10 +161,8 @@ fragment float4 fs_composite_pass(VertexOut in [[stage_in]],
     float3 col = src;
 
     // Deteksi & Peningkatan Permukaan Air Laut (Water Surface Reflection & Clarity)
-    float lumaBase = getLuma(src);
     bool isWater = (src.b > src.r * 1.15 && src.b > 0.25 && uv.y > 0.40);
     if (isWater) {
-        // Efek pantulan gelombang lembut dan kejernihan air ala gambar referensi
         float2 waterUV = clamp(uv + float2(0.0, 0.004 * sin(uv.x * 40.0 + u.resX)), float2(0.001), float2(0.999));
         float3 waterRefl = colorTex.sample(s, waterUV).rgb;
         col = mix(col, waterRefl * float3(0.9, 1.05, 1.15), 0.35);
@@ -422,7 +420,7 @@ static void InitGraphicsHooks() {
                 Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
                 if (m2) { orig_presentDrawableAtTime = method_getImplementation(m2); method_setImplementation(m2, (IMP)hooked_presentDrawableAtTime); }
                 Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
-                hif (m3) { orig_presentDrawableAfterMin = method_getImplementation(m3); method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMin); }
+                if (m3) { orig_presentDrawableAfterMin = method_getImplementation(m3); method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMin); }
             }
         }
     }
