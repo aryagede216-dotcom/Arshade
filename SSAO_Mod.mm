@@ -6,6 +6,7 @@
 #import <OpenGLES/ES3/gl.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <time.h>
 #include <stdio.h>
 
 // Parameter Efek (Default OFF saat login, diaktifkan via /ssao)
@@ -434,6 +435,9 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
 
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    float timeSec = (float)((nowNs % 3600000000000ULL) / 1000000000.0);
+
     ShaderUniforms u;
     u.aoIntensity = g_aoIntensity;
     u.aoRadius = g_aoRadius;
@@ -443,7 +447,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     u.roadGloss = g_roadGloss;
     u.blurIntensity = g_blurIntensity;
     u.cloudIntensity = g_cloudIntensity;
-    u.time = (float)CACurrentMediaTime();
+    u.time = timeSec;
     u.resX = (float)w;
     u.resY = (float)h;
     u.pad0 = 0.0f;
