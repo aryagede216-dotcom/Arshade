@@ -346,7 +346,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float noise = ignNoise(in.position.xy);
 
     // 2. Chromatic Aberration: kanal merah dan biru bergeser berlawanan arah, makin besar ke tepi layar.
-    //    Tidak lagi dimatikan di tepi kontras (justru di situ pinggiran warna terlihat); hanya diredam di tepi ekstrem.
     if (u.caIntensity > 0.005) {
         float2 radial = uv - 0.5;
         float r2 = dot(radial, radial);
@@ -415,8 +414,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     }
 
     // 5. Wet Asphalt Sheen: aspal basah + genangan yang memantulkan langit/bangunan.
-    //    Sinar layar diproyeksikan ke bidang jalan memakai arah dan tinggi kamera 3D dari Lua,
-    //    pantulan adalah cermin planar terhadap garis horizon yang dihitung dari kemiringan kamera.
     if (u.wetIntensity > 0.01) {
         float3 camFwd = normalize(float3(u.camFwdX, u.camFwdY, u.camFwdZ));
         float3 camRight = cross(camFwd, float3(u.camUpX, u.camUpY, u.camUpZ));
@@ -435,7 +432,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             float groundDist = camH / max(-rayDir.z, 0.03);
             float distFade = 1.0 - smoothstep(30.0, 90.0, groundDist);
 
-            // Hanya aspal/beton abu-abu: bukan marka putih (terlalu terang) dan bukan rumput/tanah (berwarna)
             half3 bc = base.rgb;
             half maxC = max(bc.r, max(bc.g, bc.b));
             half minC = min(bc.r, min(bc.g, bc.b));
@@ -444,7 +440,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             float roadMask = float(lowSat * roadLuma) * groundW * distFade;
 
             if (roadMask > 0.01) {
-                // Genangan terkunci pada koordinat dunia (tidak ikut bergeser saat kamera berputar)
                 float2 wxy = float2(u.camPosX, u.camPosY) + rayDir.xy * groundDist;
                 float n1 = sin(wxy.x * 0.21 + sin(wxy.y * 0.17) * 1.3);
                 float n2 = sin(wxy.y * 0.19 - cos(wxy.x * 0.15) * 1.3);
@@ -452,11 +447,9 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 float field = (n1 + n2) * 0.35 + n3 * 0.15;
                 float puddle = smoothstep(-0.10, 0.35, field);
 
-                // Seluruh aspal lembap dan lebih gelap; genangan paling gelap
                 float damp = roadMask * u.wetIntensity;
                 col *= half(1.0 - saturate(damp * (0.16 + 0.16 * puddle)));
 
-                // Garis horizon di layar dari kemiringan kamera, lalu cermin planar terhadapnya
                 float fz = clamp(camFwd.z, -0.98, 0.98);
                 float horizonY = 0.5 + (fz / sqrt(1.0 - fz * fz)) / (2.0 * tanHalfFov);
                 float grazing = 1.0 - saturate(-rayDir.z);
@@ -471,7 +464,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
                 if (reflAmt > 0.01) {
                     float2 rC = clamp(rUV, float2(0.02), float2(0.98));
-                    // Jangan memantulkan HUD ke aspal
                     bool srcHUD = useAO ? (aoTex.sample(s, rC).b > 0.35h)
                                         : detectHUDCenter(colorTex, s, rC, texel, getLuma(colorTex.sample(s, rC).rgb));
                     if (!srcHUD) {
@@ -488,7 +480,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // 6. Adaptive Sharpen: menajamkan detail tekstur; hanya tepi yang sangat kontras diredam agar tidak muncul halo
+    // 6. Adaptive Sharpen
     if (u.sharpness > 0.01) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
@@ -501,8 +493,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 1.25) * edgeGuard;
     }
 
-    // 7. Bloom: pendar di sekitar sumber cahaya terang (12 tap, 3 cincin: 6, 15, 32 px).
-    //    Langit/dinding terang yang luas diredam agar siang tidak berkabut; lampu kecil di area gelap menyala penuh.
+    // 7. Bloom
     if (u.bloomIntensity > 0.01) {
         constexpr float2 dirs[4]  = { float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0) };
         constexpr float2 rots[3]  = { float2(1.0, 0.0), float2(0.8660, 0.5), float2(0.5, 0.8660) };
@@ -530,8 +521,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (acc / wsum) * half(u.bloomIntensity * 2.6) * areaSuppress;
     }
 
-    // 8. Anamorphic Glare: garis kilau horizontal kebiruan dari titik terang KECIL (lampu).
-    //    Langit dan dinding putih yang luas diabaikan (sebelumnya menutupi seluruh langit).
+    // 8. Anamorphic Glare
     if (u.anamorphicIntensity > 0.01) {
         constexpr float anamOffsets[10] = { -1.0, -0.78, -0.58, -0.40, -0.22, 0.22, 0.40, 0.58, 0.78, 1.0 };
         float streakW = 120.0 * scale;
@@ -553,7 +543,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (anamAcc / 1.6h) * anamTint * half(u.anamorphicIntensity) * spotOnly;
     }
 
-    // 9. God Rays: sinar dari arah matahari (posisi layar dikirim dari Lua). Hanya aktif jika matahari di depan kamera.
+    // 9. God Rays
     if (u.godraysIntensity > 0.01 && u.sunVis > 0.01) {
         float2 sunPos = float2(u.sunX, u.sunY);
         float skyLimit = clamp(u.sunY + 0.22, 0.42, 0.72);
@@ -577,7 +567,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (rayAcc / 7.0h) * sunTint * half(u.godraysIntensity * u.sunVis * sunDistFade * 1.4);
     }
 
-    // 10. PS2 Classic Look: nuansa jingga keemasan + kabut hangat tipis di bayangan
+    // 10. PS2 Classic Look
     if (u.ps2Intensity > 0.01) {
         half p = half(saturate(u.ps2Intensity));
         half3 goldenTint = half3(1.12h, 0.99h, 0.80h);
