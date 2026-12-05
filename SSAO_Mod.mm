@@ -9,19 +9,23 @@
 // ============================================================================
 // State & Uniforms
 // ============================================================================
-static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 1.20f;
-static float g_aoRadius         = 0.95f;
-static float g_bloomIntensity   = 0.45f;
-static float g_gradingIntensity = 0.80f;
-static float g_saturation       = 1.10f;
-static float g_vignette         = 0.25f;
-static float g_sharpness        = 0.30f;
-static float g_tonemap          = 0.35f;
-static float g_motionBlur       = 0.45f;
-static float g_velX             = 0.0f;
-static float g_velY             = 0.0f;
-static float g_speedFactor      = 0.0f;
+static bool  g_shaderEnabled      = false;
+static float g_aoIntensity        = 1.20f;
+static float g_aoRadius           = 0.95f;
+static float g_bloomIntensity     = 0.45f;
+static float g_gradingIntensity   = 0.80f;
+static float g_saturation         = 1.10f;
+static float g_vignette           = 0.25f;
+static float g_sharpness          = 0.30f;
+static float g_tonemap            = 0.35f;
+static float g_motionBlur         = 0.45f;
+static float g_velX               = 0.0f;
+static float g_velY               = 0.0f;
+static float g_speedFactor        = 0.0f;
+static float g_fxaaStrength       = 0.75f;
+static float g_colormodIntensity  = 0.65f;
+static float g_colormodVibrance   = 0.35f;
+static float g_colormodTemp       = 0.10f;
 
 static volatile int g_metalFrames = 0;
 static volatile int g_drawnFrames = 0;
@@ -30,7 +34,7 @@ static int  g_lastH = 0;
 static char g_statusStr[64]    = "Siap";
 static char g_debugBuffer[512] = "";
 
-// 16 float = 64 byte (16-byte aligned untuk Metal constant buffer)
+// 20 float = 80 byte (16-byte aligned untuk Metal constant buffer)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -46,6 +50,10 @@ struct ShaderUniforms {
     float velX;
     float velY;
     float speedFactor;
+    float fxaaStrength;
+    float colormodIntensity;
+    float colormodVibrance;
+    float colormodTemp;
     float pad0;
     float pad1;
 };
@@ -62,7 +70,7 @@ static NSUInteger                 g_mtlH         = 0;
 static bool                       g_hasPrevFrame = false;
 
 // ============================================================================
-// Metal Shader (FP16 Color Math + Reprojected Motion Blur)
+// Metal Shader (FP16 + FXAA + ColorMod + Motion Blur)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -83,6 +91,10 @@ struct Uniforms {
     float velX;
     float velY;
     float speedFactor;
+    float fxaaStrength;
+    float colormodIntensity;
+    float colormodVibrance;
+    float colormodTemp;
     float pad0;
     float pad1;
 };
@@ -111,6 +123,90 @@ inline float ignNoise(float2 pos) {
 
 inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
+}
+
+// Fast Approximate Anti-Aliasing (FXAA 3.11 Lite FP16)
+inline half3 applyFXAA(texture2d<half> tex, sampler s, float2 uv, float2 texel, half3 centerCol, float strength) {
+    half lumaM  = getLuma(centerCol);
+    half lumaNW = getLuma(tex.sample(s, uv + float2(-texel.x, -texel.y)).rgb);
+    half lumaNE = getLuma(tex.sample(s, uv + float2( texel.x, -texel.y)).rgb);
+    half lumaSW = getLuma(tex.sample(s, uv + float2(-texel.x,  texel.y)).rgb);
+    half lumaSE = getLuma(tex.sample(s, uv + float2( texel.x,  texel.y)).rgb);
+
+    half lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    half lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    half lumaRange = lumaMax - lumaMin;
+
+    // Early-exit pada area tanpa tepi tajam (hemat GPU)
+    if (lumaRange < max(0.0312h, lumaMax * 0.125h)) {
+        return centerCol;
+    }
+
+    float2 dir;
+    dir.x = -float((lumaNW + lumaNE) - (lumaSW + lumaSE));
+    dir.y =  float((lumaNW + lumaSW) - (lumaNE + lumaSE));
+
+    float dirReduce = max(float(lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, float2(-8.0), float2(8.0)) * texel;
+
+    half3 rgbA = 0.5h * (
+        tex.sample(s, clamp(uv + dir * (1.0 / 3.0 - 0.5), float2(0.001), float2(0.999))).rgb +
+        tex.sample(s, clamp(uv + dir * (2.0 / 3.0 - 0.5), float2(0.001), float2(0.999))).rgb
+    );
+
+    half3 rgbB = rgbA * 0.5h + 0.25h * (
+        tex.sample(s, clamp(uv + dir * -0.5, float2(0.001), float2(0.999))).rgb +
+        tex.sample(s, clamp(uv + dir *  0.5, float2(0.001), float2(0.999))).rgb
+    );
+
+    half lumaB = getLuma(rgbB);
+    half3 aaCol = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    return mix(centerCol, aaCol, half(saturate(strength)));
+}
+
+// ColorMod GTA SA PC (Contrast S-Curve + Smart Vibrance + Temperature/Split Tint)
+inline half3 applyColorMod(half3 col, float intensity, float vibrance, float temp) {
+    half3 res = col;
+
+    // 1. Smart Vibrance (mengangkat warna kusam tanpa merusak area sudah jenuh)
+    if (abs(vibrance) > 0.005) {
+        half luma = getLuma(res);
+        half maxC = max(res.r, max(res.g, res.b));
+        half minC = min(res.r, min(res.g, res.b));
+        half sat  = maxC - minC;
+        half vibWeight = half(vibrance) * (1.0h - sat);
+        res = mix(half3(luma), res, 1.0h + vibWeight);
+    }
+
+    // 2. Suhu Warna (Warm Los Santos / Cool San Fierro)
+    if (abs(temp) > 0.005) {
+        half t = half(clamp(temp, -1.0, 1.0));
+        half3 warmCool = half3(1.0h + 0.14h * t, 1.0h + 0.02h * t, 1.0h - 0.15h * t);
+        half lumaBefore = getLuma(res);
+        res *= warmCool;
+        half lumaAfter = max(getLuma(res), 0.001h);
+        res *= (lumaBefore / lumaAfter); // Pertahankan kecerahan asli
+    }
+
+    // 3. Contrast & Gamma Punch ala ColorMod.asi
+    if (intensity > 0.005) {
+        half k = half(saturate(intensity));
+        // Gamma sedikit lebih pekat agar aspal & bayangan kendaraan terlihat solid
+        half3 gammaCol = pow(max(res, half3(0.0001h)), half3(1.0h + 0.14h * k));
+        // Smooth S-curve contrast
+        half3 sCurve = gammaCol * gammaCol * (3.0h - 2.0h * gammaCol);
+        half3 modCol = mix(gammaCol, sCurve, 0.38h * k);
+
+        // Sedikit lift warm pada highlight dan cool pada shadow
+        half l = getLuma(modCol);
+        half3 splitTint = mix(half3(0.95h, 0.99h, 1.05h), half3(1.05h, 1.01h, 0.94h), smoothstep(0.2h, 0.8h, l));
+        modCol *= mix(half3(1.0h), splitTint, 0.45h * k);
+
+        res = mix(res, saturate(modCol), k);
+    }
+
+    return saturate(res);
 }
 
 // PASS 1: Deteksi HUD & Estimasi Ambient Occlusion (Half-Res)
@@ -160,7 +256,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Akhir (Smooth Motion Blur, AO, Sharpen, Bloom, Grading)
+// PASS 2: Komposit Akhir (FXAA, Motion Blur, AO, Sharpen, Bloom, ColorMod, Grading)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -175,22 +271,24 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half4 aoC  = aoTex.sample(s, uv);
     if (aoC.b > 0.35h) return base;
 
-    half3 src = base.rgb;
+    // 1. FXAA Anti-Aliasing (dijalankan awal agar tepi objek halus sebelum sharpen/bloom)
+    half3 src = (u.fxaaStrength > 0.01)
+              ? applyFXAA(colorTex, s, uv, texel, base.rgb, u.fxaaStrength)
+              : base.rgb;
     half3 col = src;
     float noise = ignNoise(in.position.xy);
 
-    // 1. Smooth Reprojected Motion Blur
+    // 2. Smooth Reprojected Motion Blur
     if (u.motionBlur > 0.01) {
         float2 centerDir = uv - 0.5;
         float dist = length(centerDir);
         float radialMask = smoothstep(0.15, 0.85, dist);
-        radialMask *= radialMask; // Kurva kubik halus di tengah layar
+        radialMask *= radialMask;
 
         float2 rawVec = float2(u.velX, u.velY) * 0.042
                       + centerDir * (u.speedFactor * 0.052 * radialMask);
         rawVec *= u.motionBlur;
 
-        // Soft-knee compression agar flick kamera cepat tidak patah
         float rawLen = length(rawVec);
         float maxLen = 0.075;
         float compLen = (rawLen > 1e-5) ? (rawLen / (1.0 + rawLen / maxLen)) : 0.0;
@@ -201,7 +299,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             half mbWeight = 1.0h;
             float jitter = noise - 0.5;
 
-            // 8-tap directional streak dengan kurva bobot cosine halus
             for (int i = 1; i <= 8; i++) {
                 float t = (float(i) + jitter * 0.75) / 8.5;
                 float2 sUV = clamp(uv - blurVec * t, float2(0.002), float2(0.998));
@@ -214,7 +311,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             col = mbAccum / mbWeight;
         }
 
-        // Reprojected Temporal Blend (mengikuti arah gerak agar bebas ghosting)
         float2 prevUV = clamp(uv - blurVec * 0.45, float2(0.002), float2(0.998));
         if (aoTex.sample(s, prevUV).b <= 0.35h) {
             half3 prevCol = prevTex.sample(s, prevUV).rgb;
@@ -225,7 +321,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // 2. Ambient Occlusion + Bilateral Blur
+    // 3. Ambient Occlusion + Bilateral Blur
     if (u.aoIntensity > 0.01) {
         constexpr float2 o4[4] = { float2(3.0, 0.0), float2(-3.0, 0.0), float2(0.0, 3.0), float2(0.0, -3.0) };
         half ao = aoC.r;
@@ -239,7 +335,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= (1.0h - ao / wsum);
     }
 
-    // 3. Adaptive Sharpen
+    // 4. Adaptive Sharpen (menggunakan src yang sudah ter-FXAA agar tidak bergerigi lagi)
     if (u.sharpness > 0.01) {
         half3 blur = 0.25h * (colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb +
                               colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb +
@@ -249,7 +345,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 0.9);
     }
 
-    // 4. Optimized 8-Tap Dual-Ring Bloom
+    // 5. Optimized 8-Tap Dual-Ring Bloom
     if (u.bloomIntensity > 0.01) {
         constexpr float2 dirsInner[4] = {
             float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
@@ -270,12 +366,17 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (acc / 7.4h) * half(u.bloomIntensity * 0.9);
     }
 
-    // 5. Filmic Tonemap
+    // 6. Filmic Tonemap
     if (u.tonemap > 0.01) {
         col = mix(col, acesFilm(col * 1.08h), half(saturate(u.tonemap)));
     }
 
-    // 6. Color Grading
+    // 7. ColorMod GTA SA (Contrast S-Curve + Smart Vibrance + Temperature)
+    if (u.colormodIntensity > 0.005 || abs(u.colormodVibrance) > 0.005 || abs(u.colormodTemp) > 0.005) {
+        col = applyColorMod(col, u.colormodIntensity, u.colormodVibrance, u.colormodTemp);
+    }
+
+    // 8. Color Grading
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
         half3 graded = (col - 0.5h) * (1.0h + 0.18h * g) + 0.5h;
@@ -285,7 +386,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, saturate(graded), saturate(g * 0.8h));
     }
 
-    // 7. Saturation & Vignette
+    // 9. Saturation & Vignette
     col = mix(half3(getLuma(col)), col, half(u.saturation));
 
     if (u.vignette > 0.01) {
@@ -294,7 +395,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= 1.0h - half(u.vignette) * v * v * 0.7h;
     }
 
-    // 8. Dither Anti-Banding
+    // 10. Dither Anti-Banding
     col += half((noise - 0.5) / 255.0);
 
     return half4(saturate(col), base.a);
@@ -380,7 +481,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     Class rpdCls = objc_getClass("MTLRenderPassDescriptor");
     if (!rpdCls) return;
 
-    // Salin layar bersih saat ini ke g_mtlCopyTex
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
     if (!blit) return;
     [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -396,7 +496,8 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         g_aoIntensity, g_aoRadius, g_bloomIntensity, g_gradingIntensity,
         (float)w, (float)h, g_saturation, g_vignette,
         g_sharpness, g_tonemap, g_motionBlur, g_velX,
-        g_velY, g_speedFactor, 0.0f, 0.0f
+        g_velY, g_speedFactor, g_fxaaStrength, g_colormodIntensity,
+        g_colormodVibrance, g_colormodTemp, 0.0f, 0.0f
     };
 
     // Pass 1: AO & HUD Mask
@@ -427,13 +528,13 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [compEnc endEncoding];
 
-    // Tukar pointer tekstur (Ping-Pong) tanpa extra GPU blit!
+    // Ping-pong pointer swap tanpa blit tambahan
     id<MTLTexture> tmp = g_mtlPrevTex;
     g_mtlPrevTex = g_mtlCopyTex;
     g_mtlCopyTex = tmp;
 
     g_drawnFrames++;
-    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v11 Fast");
+    if (g_drawnFrames == 1) snprintf(g_statusStr, sizeof(g_statusStr), "Metal v12 FXAA+CM");
 }
 
 // ============================================================================
@@ -444,15 +545,19 @@ extern "C" {
         g_shaderEnabled = enabled;
         if (!enabled) g_hasPrevFrame = false;
     }
-    __attribute__((visibility("default"))) void SetSSAOIntensity(float val)    { g_aoIntensity = val; }
-    __attribute__((visibility("default"))) void SetSSAORadius(float val)       { g_aoRadius = val; }
-    __attribute__((visibility("default"))) void SetBloomIntensity(float val)   { g_bloomIntensity = val; }
-    __attribute__((visibility("default"))) void SetGradingIntensity(float val) { g_gradingIntensity = val; }
-    __attribute__((visibility("default"))) void SetSaturation(float val)       { g_saturation = val; }
-    __attribute__((visibility("default"))) void SetVignette(float val)         { g_vignette = val; }
-    __attribute__((visibility("default"))) void SetSharpness(float val)        { g_sharpness = val; }
-    __attribute__((visibility("default"))) void SetTonemap(float val)          { g_tonemap = val; }
-    __attribute__((visibility("default"))) void SetMotionBlur(float val)       { g_motionBlur = val; }
+    __attribute__((visibility("default"))) void SetSSAOIntensity(float val)      { g_aoIntensity = val; }
+    __attribute__((visibility("default"))) void SetSSAORadius(float val)         { g_aoRadius = val; }
+    __attribute__((visibility("default"))) void SetBloomIntensity(float val)     { g_bloomIntensity = val; }
+    __attribute__((visibility("default"))) void SetGradingIntensity(float val)   { g_gradingIntensity = val; }
+    __attribute__((visibility("default"))) void SetSaturation(float val)         { g_saturation = val; }
+    __attribute__((visibility("default"))) void SetVignette(float val)           { g_vignette = val; }
+    __attribute__((visibility("default"))) void SetSharpness(float val)          { g_sharpness = val; }
+    __attribute__((visibility("default"))) void SetTonemap(float val)            { g_tonemap = val; }
+    __attribute__((visibility("default"))) void SetMotionBlur(float val)         { g_motionBlur = val; }
+    __attribute__((visibility("default"))) void SetFXAAStrength(float val)       { g_fxaaStrength = val; }
+    __attribute__((visibility("default"))) void SetColorModIntensity(float val)  { g_colormodIntensity = val; }
+    __attribute__((visibility("default"))) void SetColorModVibrance(float val)   { g_colormodVibrance = val; }
+    __attribute__((visibility("default"))) void SetColorModTemp(float val)       { g_colormodTemp = val; }
     __attribute__((visibility("default"))) void SetMotionVelocity(float vx, float vy, float speed) {
         g_velX = vx;
         g_velY = vy;
