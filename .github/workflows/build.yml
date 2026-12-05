@@ -2,36 +2,32 @@ name: Build iOS SSAO Dylib
 
 on:
   push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-15
+    name: Build iOS SSAO Dylib
+    runs-on: macos-15-intel
 
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-    - name: Compile SSAO_Mod.dylib
-      run: |
-        SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-        clang++ -arch arm64 \
-          -isysroot "$SDK_PATH" \
-          -miphoneos-version-min=12.0 \
-          -dynamiclib \
-          -fobjc-arc \
-          -framework Foundation \
-          -framework UIKit \
-          -framework OpenGLES \
-          -install_name @executable_path/Frameworks/SSAO_Mod.dylib \
-          SSAO_Mod.mm -o SSAO_Mod.dylib
-        
-        # Sign dylib sementara dengan ad-hoc signature
-        codesign -f -s - SSAO_Mod.dylib
+      - name: Compile SSAO_Mod.dylib
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang++ -std=c++17 -O2 -fobjc-arc -dynamiclib \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -mios-version-min=13.0 \
+            -framework Foundation \
+            -framework UIKit \
+            -framework Metal \
+            -framework QuartzCore \
+            SSAO_Mod.mm -o SSAO_Mod.dylib
 
-    - name: Upload Dylib Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: SSAO_Mod-Dylib
-        path: SSAO_Mod.dylib
+      - name: Upload Dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SSAO_Mod.dylib
+          path: SSAO_Mod.dylib
