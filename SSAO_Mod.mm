@@ -108,8 +108,8 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     float2 uv = in.uv;
     half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
 
-    // DIPERBAIKI: Mengembalikan 1.0h (terang penuh) alih-alih 0.0h agar tidak muncul kotak hitam di langit/atas layar
-    if (isInImGuiRect(uv, u) || u.aoIntensity <= 0.01f || uv.y < 0.35) {
+    // Batas uv.y diperkecil ke 0.05 agar tanah dan jalanan bawah ikut terkena MXAO[span_1](start_span)[span_1](end_span)
+    if (isInImGuiRect(uv, u) || u.aoIntensity <= 0.01f || uv.y < 0.05) {
         return half4(1.0h, centerLuma, 0.0h, 1.0h);
     }
 
