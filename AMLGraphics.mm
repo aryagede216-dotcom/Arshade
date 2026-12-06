@@ -2,157 +2,9 @@
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
-#import <mach-o/dyld.h>
-#import <mach-o/loader.h>
-#import <mach-o/nlist.h>
-#import <dlfcn.h>
-#import <string.h>
-#import <stdlib.h>
+#import <objc/runtime.h>
 #import <stdio.h>
 
-// ============================================================================
-// 1. Minimal Mach-O Arm64 Symbol Rebinder (Fishhook) untuk iOS Non-Jailbreak
-// ============================================================================
-struct rebinding {
-    const char *name;
-    void *replacement;
-    void **replaced;
-};
-
-struct rebindings_entry {
-    struct rebinding *rebindings;
-    size_t rebindings_nel;
-    struct rebindings_entry *next;
-};
-
-static struct rebindings_entry *_rebindings_head = NULL;
-
-static int prepend_rebindings(struct rebindings_entry **rebindings_head,
-                              struct rebinding rebindings[],
-                              size_t nel) {
-    struct rebindings_entry *new_entry = (struct rebindings_entry *)malloc(sizeof(struct rebindings_entry));
-    if (!new_entry) return -1;
-    new_entry->rebindings = (struct rebinding *)malloc(sizeof(struct rebinding) * nel);
-    if (!new_entry->rebindings) {
-        free(new_entry);
-        return -1;
-    }
-    memcpy(new_entry->rebindings, rebindings, sizeof(struct rebinding) * nel);
-    new_entry->rebindings_nel = nel;
-    new_entry->next = *rebindings_head;
-    *rebindings_head = new_entry;
-    return 0;
-}
-
-static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
-                                           struct section_64 *section,
-                                           intptr_t slide,
-                                           struct nlist_64 *symtab,
-                                           char *strtab,
-                                           uint32_t *indirect_symtab) {
-    uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
-    void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
-
-    for (uint i = 0; i < section->size / sizeof(void *); i++) {
-        uint32_t symtab_index = indirect_symbol_indices[i];
-        if (symtab_index == INDIRECT_SYMBOL_ABS || symtab_index == INDIRECT_SYMBOL_LOCAL ||
-            symtab_index == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
-            continue;
-        }
-        uint32_t strtab_offset = symtab[symtab_index].n_un.n_strx;
-        char *symbol_name = strtab + strtab_offset;
-        if (strnlen(symbol_name, 2) < 2) continue;
-
-        struct rebindings_entry *cur = rebindings;
-        while (cur) {
-            for (size_t j = 0; j < cur->rebindings_nel; j++) {
-                if (strcmp(&symbol_name[1], cur->rebindings[j].name) == 0) {
-                    if (cur->rebindings[j].replaced != NULL &&
-                        indirect_symbol_bindings[i] != cur->rebindings[j].replacement) {
-                        *(cur->rebindings[j].replaced) = indirect_symbol_bindings[i];
-                    }
-                    indirect_symbol_bindings[i] = cur->rebindings[j].replacement;
-                    goto symbol_loop;
-                }
-            }
-            cur = cur->next;
-        }
-    symbol_loop:;
-    }
-}
-
-static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
-                                     const struct mach_header *header,
-                                     intptr_t slide) {
-    Dl_info info;
-    if (dladdr(header, &info) == 0) return;
-
-    struct segment_command_64 *cur_seg_cmd;
-    struct segment_command_64 *linkedit_segment = NULL;
-    struct symtab_command *symtab_cmd = NULL;
-    struct dysymtab_command *dysymtab_cmd = NULL;
-
-    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
-        cur_seg_cmd = (struct segment_command_64 *)cur;
-        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
-            if (strcmp(cur_seg_cmd->segname, SEG_LINKEDIT) == 0) {
-                linkedit_segment = cur_seg_cmd;
-            }
-        } else if (cur_seg_cmd->cmd == LC_SYMTAB) {
-            symtab_cmd = (struct symtab_command *)cur_seg_cmd;
-        } else if (cur_seg_cmd->cmd == LC_DYSYMTAB) {
-            dysymtab_cmd = (struct dysymtab_command *)cur_seg_cmd;
-        }
-    }
-
-    if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || !dysymtab_cmd->nindirectsyms) return;
-
-    uintptr_t linkedit_base = (uintptr_t)slide + linkedit_segment->vmaddr - linkedit_segment->fileoff;
-    struct nlist_64 *symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
-    char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
-    uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
-
-    cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
-        cur_seg_cmd = (struct segment_command_64 *)cur;
-        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
-            if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 &&
-                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0) {
-                continue;
-            }
-            for (uint j = 0; j < cur_seg_cmd->nsects; j++) {
-                struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64)) + j;
-                if ((sect->flags & SECTION_TYPE) == S_LAZY_SYMBOL_POINTERS ||
-                    (sect->flags & SECTION_TYPE) == S_NON_LAZY_SYMBOL_POINTERS) {
-                    perform_rebinding_with_section(rebindings, sect, slide, symtab, strtab, indirect_symtab);
-                }
-            }
-        }
-    }
-}
-
-static void _rebind_symbols_for_image(const struct mach_header *header, intptr_t slide) {
-    rebind_symbols_for_image(_rebindings_head, header, slide);
-}
-
-static int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) {
-    int retval = prepend_rebindings(&_rebindings_head, rebindings, rebindings_nel);
-    if (retval < 0) return retval;
-    if (!_rebindings_head->next) {
-        _dyld_register_func_for_add_image(_rebind_symbols_for_image);
-    } else {
-        uint32_t c = _dyld_image_count();
-        for (uint32_t i = 0; i < c; i++) {
-            _rebind_symbols_for_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
-        }
-    }
-    return 0;
-}
-
-// ============================================================================
-// 2. OpenGL ES AML Post-Processing Pipeline
-// ============================================================================
 static GLuint gProgram = 0;
 static GLuint gScreenTex = 0;
 static GLuint gCopyFBO = 0;
@@ -161,14 +13,14 @@ static GLuint gVBO = 0;
 static GLint gTexWidth = 0;
 static GLint gTexHeight = 0;
 
+// Diagnostik real-time untuk ditampilkan di menu Lua
 static uint64_t gFrameCount = 0;
 static GLint    gLastWidth = 0;
 static GLint    gLastHeight = 0;
 static GLenum   gLastGLError = GL_NO_ERROR;
-static bool     gDidDrawThisFrame = false;
-static char     gDebugBuffer[128] = "Menunggu frame render...";
+static char     gDebugBuffer[128] = "Menunggu inisialisasi hook...";
 
-// Variabel kontrol dari Lua FFI
+// Variabel kontrol yang terhubung ke Lua FFI
 static bool  gAMLEnabled  = false;
 static float gAMLVibrance = 0.65f;
 static float gAMLBloom    = 0.45f;
@@ -207,7 +59,7 @@ extern "C" {
     }
     __attribute__((visibility("default"))) const char* GetAMLDebugInfo(void) {
         snprintf(gDebugBuffer, sizeof(gDebugBuffer), "Hook: %s | Frame: %llu | Res: %dx%d | GL: 0x%X",
-                 (gFrameCount > 0) ? "AKTIF" : "MENUNGGU",
+                 (gFrameCount > 1) ? "AKTIF" : "MENUNGGU",
                  (unsigned long long)gFrameCount,
                  gLastWidth, gLastHeight, gLastGLError);
         return gDebugBuffer;
@@ -290,7 +142,7 @@ void main() {
         }
     }
 
-    // 1. Sharpening detail jalan & kendaraan
+    // 1. Sharpening detail tekstur jalan & kendaraan
     vec3 color = applySharpen(baseColor, vUV, uTexelSize, uSharpen);
 
     // 2. Radiosity / Sky Bloom ala AML
@@ -377,165 +229,145 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
     }
 }
 
-// ============================================================================
-// 3. Hook Fungsi C OpenGL ES (glDrawElements, glDrawArrays, glBindRenderbuffer)
-// ============================================================================
-static void (*orig_glDrawElements)(GLenum mode, GLsizei count, GLenum type, const void *indices) = NULL;
-static void (*orig_glDrawArrays)(GLenum mode, GLint first, GLsizei count) = NULL;
-static void (*orig_glBindRenderbuffer)(GLenum target, GLuint renderbuffer) = NULL;
+@interface EAGLContext (AMLGraphicsHook)
+- (BOOL)aml_presentRenderbuffer:(NSUInteger)target;
+@end
 
-static void hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
-    gDidDrawThisFrame = true;
-    if (orig_glDrawElements) {
-        orig_glDrawElements(mode, count, type, indices);
-    } else {
-        glDrawElements(mode, count, type, indices);
-    }
-}
+@implementation EAGLContext (AMLGraphicsHook)
 
-static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    gDidDrawThisFrame = true;
-    if (orig_glDrawArrays) {
-        orig_glDrawArrays(mode, first, count);
-    } else {
-        glDrawArrays(mode, first, count);
-    }
-}
+- (BOOL)aml_presentRenderbuffer:(NSUInteger)target {
+    gFrameCount++;
 
-static void applyAMLShaderToRenderbuffer(GLuint presentRB, GLint width, GLint height) {
-    while (glGetError() != GL_NO_ERROR) {}
+    if (gAMLEnabled) {
+        [EAGLContext setCurrentContext:self];
 
-    GLint prevDrawFBO = 0, prevReadFBO = 0;
-    GLint prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevVBO = 0, prevVAO = 0;
-    GLint prevViewport[4] = {0};
+        while (glGetError() != GL_NO_ERROR) {}
 
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFBO);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFBO);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVBO);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
-    glGetIntegerv(GL_VIEWPORT, prevViewport);
+        GLint presentRB = 0;
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &presentRB);
 
-    GLboolean wasDepthTest = glIsEnabled(GL_DEPTH_TEST);
-    GLboolean wasBlend     = glIsEnabled(GL_BLEND);
-    GLboolean wasCullFace  = glIsEnabled(GL_CULL_FACE);
-    GLboolean wasScissor   = glIsEnabled(GL_SCISSOR_TEST);
-
-    initPipelineIfNeeded(width, height);
-
-    if (gProgram != 0 && gScreenTex != 0 && gCopyFBO != 0 && gPresentFBO != 0 && gVBO != 0) {
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_BLEND);
-        glDisable(GL_CULL_FACE);
-        glDisable(GL_SCISSOR_TEST);
-
-        glBindFramebuffer(GL_FRAMEBUFFER, gPresentFBO);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, presentRB);
-
-        // Salin layar saat ini (termasuk efek SSAO) ke gScreenTex
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, gPresentFBO);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gCopyFBO);
-        glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-
-        GLenum err = glGetError();
-        if (err != GL_NO_ERROR) {
-            glBindFramebuffer(GL_FRAMEBUFFER, gPresentFBO);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, gScreenTex);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
-            err = glGetError();
-        }
-        gLastGLError = err;
-
-        // Render kembali efek shader AML langsung ke presentRB
-        glBindFramebuffer(GL_FRAMEBUFFER, gPresentFBO);
-        glBindVertexArray(0);
-        glViewport(0, 0, width, height);
-
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, gScreenTex);
-
-        glUseProgram(gProgram);
-        glUniform1i(glGetUniformLocation(gProgram, "uScreenTex"), 0);
-        glUniform2f(glGetUniformLocation(gProgram, "uTexelSize"), 1.0f / (float)width, 1.0f / (float)height);
-        glUniform1f(glGetUniformLocation(gProgram, "uVibrance"), gAMLVibrance);
-        glUniform1f(glGetUniformLocation(gProgram, "uBloom"), gAMLBloom);
-        glUniform1f(glGetUniformLocation(gProgram, "uContrast"), gAMLContrast);
-        glUniform1f(glGetUniformLocation(gProgram, "uSharpen"), gAMLSharpen);
-        glUniform1f(glGetUniformLocation(gProgram, "uWarmth"), gAMLWarmth);
-        glUniform4f(glGetUniformLocation(gProgram, "uOverlayRect"), gOverlayX, gOverlayY, gOverlayW, gOverlayH);
-        glUniform1f(glGetUniformLocation(gProgram, "uOverlayActive"), gOverlayActive ? 1.0f : 0.0f);
-
-        glBindBuffer(GL_ARRAY_BUFFER, gVBO);
-        glEnableVertexAttribArray(0);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)0);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)(2 * sizeof(GLfloat)));
-
-        if (orig_glDrawArrays) {
-            orig_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        } else {
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        GLint width = 0, height = 0;
+        if (presentRB != 0) {
+            glGetRenderbufferParameteriv((GLenum)target, GL_RENDERBUFFER_WIDTH, &width);
+            glGetRenderbufferParameteriv((GLenum)target, GL_RENDERBUFFER_HEIGHT, &height);
         }
 
-        glDisableVertexAttribArray(1);
-    }
+        GLint prevViewport[4] = {0};
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
 
-    glBindVertexArray((GLuint)prevVAO);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFBO);
-    if (orig_glBindRenderbuffer) {
-        orig_glBindRenderbuffer(GL_RENDERBUFFER, presentRB);
-    }
-    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        if (width <= 0 || height <= 0) {
+            width = prevViewport[2];
+            height = prevViewport[3];
+        }
 
-    if (wasDepthTest) glEnable(GL_DEPTH_TEST);
-    if (wasBlend)     glEnable(GL_BLEND);
-    if (wasCullFace)  glEnable(GL_CULL_FACE);
-    if (wasScissor)   glEnable(GL_SCISSOR_TEST);
+        if (presentRB != 0 && width > 0 && height > 0) {
+            gLastWidth = width;
+            gLastHeight = height;
 
-    glBindBuffer(GL_ARRAY_BUFFER, prevVBO);
-    glBindTexture(GL_TEXTURE_2D, prevTex);
-    glActiveTexture(prevActiveTex);
-    glUseProgram(prevProgram);
-}
+            GLint prevDrawFBO = 0, prevReadFBO = 0;
+            GLint prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevVBO = 0, prevVAO = 0;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFBO);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFBO);
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVBO);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
 
-static void hook_glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
-    if (orig_glBindRenderbuffer) {
-        orig_glBindRenderbuffer(target, renderbuffer);
-    } else {
-        glBindRenderbuffer(target, renderbuffer);
-    }
+            GLboolean wasDepthTest = glIsEnabled(GL_DEPTH_TEST);
+            GLboolean wasBlend     = glIsEnabled(GL_BLEND);
+            GLboolean wasCullFace  = glIsEnabled(GL_CULL_FACE);
+            GLboolean wasScissor   = glIsEnabled(GL_SCISSOR_TEST);
 
-    if (target == GL_RENDERBUFFER && renderbuffer != 0 && gDidDrawThisFrame) {
-        GLint fmt = 0, w = 0, h = 0;
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &fmt);
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+            initPipelineIfNeeded(width, height);
 
-        // Pastikan renderbuffer ini adalah layar utama (bukan depth/stencil buffer)
-        bool isDepthOrStencil = (fmt == 0x81A5 || fmt == 0x81A6 || fmt == 0x81A7 || fmt == 0x88F0 || fmt == 0x8D48);
-        if (!isDepthOrStencil && w >= 640 && h >= 320) {
-            gDidDrawThisFrame = false;
-            gFrameCount++;
-            gLastWidth = w;
-            gLastHeight = h;
+            if (gProgram != 0 && gScreenTex != 0 && gCopyFBO != 0 && gPresentFBO != 0 && gVBO != 0) {
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_BLEND);
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_SCISSOR_TEST);
 
-            if (gAMLEnabled) {
-                applyAMLShaderToRenderbuffer(renderbuffer, w, h);
+                glBindFramebuffer(GL_FRAMEBUFFER, gPresentFBO);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, (GLuint)presentRB);
+
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, gPresentFBO);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gCopyFBO);
+                glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+                GLenum err = glGetError();
+                if (err != GL_NO_ERROR) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, gPresentFBO);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, gScreenTex);
+                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+                    err = glGetError();
+                }
+                gLastGLError = err;
+
+                glBindFramebuffer(GL_FRAMEBUFFER, gPresentFBO);
+                glBindVertexArray(0);
+                glViewport(0, 0, width, height);
+
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, gScreenTex);
+
+                glUseProgram(gProgram);
+                glUniform1i(glGetUniformLocation(gProgram, "uScreenTex"), 0);
+                glUniform2f(glGetUniformLocation(gProgram, "uTexelSize"), 1.0f / (float)width, 1.0f / (float)height);
+                glUniform1f(glGetUniformLocation(gProgram, "uVibrance"), gAMLVibrance);
+                glUniform1f(glGetUniformLocation(gProgram, "uBloom"), gAMLBloom);
+                glUniform1f(glGetUniformLocation(gProgram, "uContrast"), gAMLContrast);
+                glUniform1f(glGetUniformLocation(gProgram, "uSharpen"), gAMLSharpen);
+                glUniform1f(glGetUniformLocation(gProgram, "uWarmth"), gAMLWarmth);
+                glUniform4f(glGetUniformLocation(gProgram, "uOverlayRect"), gOverlayX, gOverlayY, gOverlayW, gOverlayH);
+                glUniform1f(glGetUniformLocation(gProgram, "uOverlayActive"), gOverlayActive ? 1.0f : 0.0f);
+
+                glBindBuffer(GL_ARRAY_BUFFER, gVBO);
+                glEnableVertexAttribArray(0);
+                glEnableVertexAttribArray(1);
+                glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)0);
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)(2 * sizeof(GLfloat)));
+
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+                glDisableVertexAttribArray(1);
             }
+
+            glBindVertexArray((GLuint)prevVAO);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFBO);
+            glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)presentRB);
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+
+            if (wasDepthTest) glEnable(GL_DEPTH_TEST);
+            if (wasBlend)     glEnable(GL_BLEND);
+            if (wasCullFace)  glEnable(GL_CULL_FACE);
+            if (wasScissor)   glEnable(GL_SCISSOR_TEST);
+
+            glBindBuffer(GL_ARRAY_BUFFER, prevVBO);
+            glBindTexture(GL_TEXTURE_2D, prevTex);
+            glActiveTexture(prevActiveTex);
+            glUseProgram(prevProgram);
         }
     }
+
+    return [self aml_presentRenderbuffer:target];
 }
+
+@end
 
 __attribute__((constructor))
 static void initializeAMLGraphics() {
-    struct rebinding rebindings[] = {
-        { "glDrawElements", (void *)hook_glDrawElements, (void **)&orig_glDrawElements },
-        { "glDrawArrays", (void *)hook_glDrawArrays, (void **)&orig_glDrawArrays },
-        { "glBindRenderbuffer", (void *)hook_glBindRenderbuffer, (void **)&orig_glBindRenderbuffer }
-    };
-    rebind_symbols(rebindings, 3);
+    // Pasang swizzle setelah SSAO_Mod selesai inisialisasi agar membungkus di atas rantai SSAO
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        Class cls = objc_getClass("EAGLContext");
+        if (!cls) return;
+
+        Method origMethod = class_getInstanceMethod(cls, @selector(presentRenderbuffer:));
+        Method hookMethod = class_getInstanceMethod(cls, @selector(aml_presentRenderbuffer:));
+
+        if (origMethod && hookMethod) {
+            method_exchangeImplementations(origMethod, hookMethod);
+        }
+    });
 }
