@@ -12,9 +12,10 @@
 static bool  g_shaderEnabled    = false;
 static float g_aoIntensity      = 1.15f;
 static float g_aoRadius         = 1.00f;
-static float g_dofIntensity     = 0.85f;
-static float g_dofFocus         = 0.65f;
-static float g_dofFar           = 0.85f;
+static float g_dofIntensity     = 1.00f;
+static float g_dofFocus         = 0.75f;
+static float g_dofFar           = 1.00f;
+static float g_dofNear          = 0.65f;
 static float g_colorMod1        = 0.70f;
 static float g_colorMod2        = 0.60f;
 static float g_gradingIntensity = 0.45f;
@@ -45,8 +46,8 @@ struct ShaderUniforms {
     float dofIntensity;
     float dofFocus;
     float dofFar;
+    float dofNear;
     float _pad0;
-    float _pad1;
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
@@ -59,7 +60,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (MXAO + Bilateral CinematicDOF + Timecyc ColorMod)
+// Metal Shader (MXAO + 3-Plane CinematicDOF + Timecyc ColorMod)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -80,8 +81,8 @@ struct Uniforms {
     float dofIntensity;
     float dofFocus;
     float dofFar;
+    float dofNear;
     float _pad0;
-    float _pad1;
 };
 
 struct VertexOut {
@@ -110,7 +111,7 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
-// Deteksi garis tipis 1-piksel (teks chat, radar, ikon HUD)
+// Deteksi garis tipis 1-piksel (teks chat, ikon HUD, angka uang)
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
@@ -122,28 +123,43 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     return (horzLine || vertLine || maxJump > 0.74h);
 }
 
-// Hitung Circle of Confusion (CoC) mulus berbasis perspektif horizon & kabut atmosfer
-// Tanpa oval tengah dan tanpa kotak HUD sehingga tidak ada halo maupun garis potong
-inline half computeCleanCoC(float2 uv, half3 sampleCol, half3 fogCol, half localContrast, float dofFocus, float dofFar) {
-    // 1. Posisi garis fokus: tanah bawah dekat kamera tetap tajam, area menuju horizon makin blur
-    float focusLine = mix(0.62, 0.36, saturate(dofFocus / 1.5));
-    half verticalDepth = 1.0h - smoothstep(half(focusLine - 0.18), half(focusLine + 0.10), half(uv.y));
+// 3-Plane Circle of Confusion (CoC):
+// 1. Far Plane: Seluruh objek GTA di belakang karakter (pohon, bukit, bangunan)
+// 2. Focus Plane: Karakter utama & area pijakan di radius fokus
+// 3. Near Plane: Permukaan & objek di depan karakter (dekat kamera)
+inline half compute3PlaneCoC(float2 uv, float aspect, float dofFocus, float dofFar, float dofNear) {
+    // Lindungi lingkaran minimap/radar di pojok kiri bawah
+    float2 radarDelta = float2((uv.x - 0.115) * aspect, uv.y - 0.805);
+    if (length(radarDelta) < 0.145) return 0.0h;
 
-    // 2. Redam sedikit di langit paling atas agar gradasi langit tetap mulus
-    half skyTopFade = smoothstep(0.01h, 0.08h, half(uv.y));
+    float fScale = clamp(dofFocus, 0.2, 1.5);
+    float focusNorm = saturate((fScale - 0.2) / 1.3);
 
-    // 3. Deteksi kabut atmosfer jarak jauh (objek jauh menyatu dengan warna fog timecyc,
-    //    sedangkan karakter/mobil di depan punya kontras & saturasi tinggi)
-    half fogDist = length(sampleCol - fogCol);
-    half hazeFactor = 1.0h - smoothstep(0.14h, 0.52h, fogDist);
+    // Masker siluet vertikal karakter di tengah layar agar karakter tetap tajam
+    float dx = abs(uv.x - 0.50);
+    float bodyHalfW = mix(0.038, 0.072, focusNorm);
+    float inBodyX = 1.0 - smoothstep(bodyHalfW, bodyHalfW + 0.026, dx);
+    float inBodyY = smoothstep(0.34, 0.40, uv.y) * (1.0 - smoothstep(0.89, 0.94, uv.y));
+    float charMask = inBodyX * inBodyY;
 
-    // 4. Kunci ketajaman objek berdetail tinggi di area foreground-tengah (karakter & mobil dekat)
-    half foregroundZone = smoothstep(0.32h, 0.65h, half(uv.y));
-    half detailLock = 1.0h - saturate(localContrast * 5.5h) * foregroundZone;
+    // Lebar radius area tajam di sekitar pijakan karakter
+    float bandHalf = mix(0.035, 0.19, focusNorm);
 
-    half farBoost = mix(0.45h, half(clamp(dofFar, 0.0, 1.5)), hazeFactor);
-    half coc = verticalDepth * skyTopFade * farBoost * detailLock;
-    return saturate(coc);
+    // Belakang karakter (Far Field: dari belakang pijakan karakter hingga pepohonan & horizon)
+    float farStart = 0.81 - bandHalf * 0.55;
+    float farFull  = 0.58 - bandHalf;
+    float farFactor = 1.0 - smoothstep(farFull, farStart, uv.y);
+
+    // Depan karakter (Near Field: area tanah & objek di depan kaki karakter menuju kamera)
+    float nearStart = 0.83 + bandHalf * 0.25;
+    float nearFull  = min(0.97, nearStart + 0.11);
+    float nearFactor = smoothstep(nearStart, nearFull, uv.y);
+
+    float depthBlur = max(farFactor * clamp(dofFar, 0.0, 1.5),
+                          nearFactor * clamp(dofNear, 0.0, 1.5));
+
+    float coc = depthBlur * (1.0 - charMask);
+    return half(saturate(coc));
 }
 
 // PASS 1: ReShade-Style MXAO (3-Ring Micro-Crevice, Contact & Ambient Occlusion)
@@ -234,7 +250,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama (MXAO + Bilateral CinematicDOF + Timecyc ColorMod)
+// PASS 2: Komposit Utama (3-Plane CinematicDOF + MXAO + Timecyc ColorMod)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -244,6 +260,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float2 uv = in.uv;
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
     float scale = max(u.resY, 1.0) / 1080.0;
+    float aspect = max(u.resX, 1.0) / max(u.resY, 1.0);
 
     half4 base = colorTex.sample(s, uv);
     half baseLuma = getLuma(base.rgb);
@@ -263,54 +280,19 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // Hitung kontras lokal 4-arah (dipakai oleh CinematicDOF dan LumaSharpen)
-    half3 nL = colorTex.sample(s, uv + float2(-texel.x * 1.5, 0.0)).rgb;
-    half3 nR = colorTex.sample(s, uv + float2( texel.x * 1.5, 0.0)).rgb;
-    half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y * 1.5)).rgb;
-    half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y * 1.5)).rgb;
-    half3 avgCross = 0.25h * (nL + nR + nD + nU);
-    half localEdge = abs(baseLuma - getLuma(avgCross));
-
-    // Ekstraksi warna atmosfer & kabut horizon timecyc aktif
-    half3 timecycTint = half3(1.0h);
-    half3 horizonFog  = half3(0.65h);
-    half envLuma = 0.5h;
-    if (u.colorMod1 > 0.01 || u.colorMod2 > 0.01 || u.dofIntensity > 0.01) {
-        constexpr float2 envUVs[6] = {
-            float2(0.20, 0.16), float2(0.50, 0.14), float2(0.80, 0.16),
-            float2(0.25, 0.36), float2(0.75, 0.36), float2(0.50, 0.68)
-        };
-        half3 envAccum = half3(0.0h);
-        half envLumaSum = 0.0h;
-        for (int i = 0; i < 6; i++) {
-            half3 sc = colorTex.sample(s, envUVs[i]).rgb;
-            half sl = getLuma(sc);
-            half w = (i < 3) ? 1.35h : 0.75h;
-            envAccum += sc * w;
-            envLumaSum += sl * w;
-        }
-        half totalW = 6.30h;
-        half3 avgEnv = envAccum / totalW;
-        envLuma = max(envLumaSum / totalW, 0.08h);
-        horizonFog = avgEnv;
-
-        half3 rawTint = clamp(avgEnv / envLuma, half3(0.66h), half3(1.40h));
-        timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
-    }
-
-    // 1. Bilateral CinematicDOF (Blur Latar Belakang Tanpa Halo Karakter & Tanpa Kotak HUD)
+    // 1. 3-Plane CinematicDOF (Blur Belakang Karakter & Depan Karakter dengan Anti-Bleed)
     half centerCoC = 0.0h;
     if (u.dofIntensity > 0.01) {
-        centerCoC = computeCleanCoC(uv, col, horizonFog, localEdge, u.dofFocus, u.dofFar);
-        if (centerCoC > 0.02h) {
-            float maxBlurPx = u.dofIntensity * 11.0 * scale * float(centerCoC);
+        centerCoC = compute3PlaneCoC(uv, aspect, u.dofFocus, u.dofFar, u.dofNear);
+        if (centerCoC > 0.015h) {
+            float maxBlurPx = u.dofIntensity * 14.5 * scale * float(centerCoC);
             float angle0 = noise * 6.2831853;
             half3 bokehAccum = col;
             half bokehWeight = 1.0h;
 
-            for (int i = 0; i < 24; i++) {
+            for (int i = 0; i < 28; i++) {
                 float fi = float(i);
-                float r = sqrt((fi + 0.5) / 24.0);
+                float r = sqrt((fi + 0.5) / 28.0);
                 float th = fi * 2.3999632 + angle0;
                 float2 offset = float2(cos(th), sin(th)) * texel * (maxBlurPx * r);
                 float2 sUV = clamp(uv + offset, float2(0.002), float2(0.998));
@@ -318,13 +300,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 half3 sCol = colorTex.sample(s, sUV).rgb;
                 half sLuma = getLuma(sCol);
                 if (!isThinHUDStroke(colorTex, s, sUV, texel, sLuma)) {
-                    // Bilateral color similarity: cegah warna baju/kulit karakter meleber ke latar belakang
-                    half colDiff = length(sCol - col);
-                    half bilateralW = exp(-colDiff * 6.5h);
-                    // Hanya ambil sampel dari zona latar belakang yang juga memiliki kedalaman blur
-                    half tapDepthW = smoothstep(0.32h, 0.58h, half(1.0 - sUV.y));
-                    half gaussianW = half(1.0 - 0.45 * r);
-                    half w = bilateralW * tapDepthW * gaussianW;
+                    // Ambil sampel sesuai kedalaman CoC-nya agar karakter tajam tidak meleber (no halo)
+                    // sementara seluruh pohon, bukit, dan objek belakang menyatu ter-blur halus
+                    half tapCoC = compute3PlaneCoC(sUV, aspect, u.dofFocus, u.dofFar, u.dofNear);
+                    half w = smoothstep(0.05h, 0.32h, tapCoC) * half(1.0 - 0.35 * r);
                     if (w > 0.005h) {
                         bokehAccum += sCol * w;
                         bokehWeight += w;
@@ -357,11 +336,42 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, shadowRich, saturate(finalAO * 1.05h)) * aoDarken;
     }
 
-    // 3. LumaSharpen (hanya pada objek fokus depan)
-    if (u.sharpness > 0.01 && centerCoC < 0.25h) {
-        half edgeGuard = (1.0h - smoothstep(0.20h, 0.55h, localEdge)) * (1.0h - centerCoC * 4.0h);
+    // 3. LumaSharpen (hanya pada objek fokus, tidak menajamkan area blur DOF)
+    if (u.sharpness > 0.01 && centerCoC < 0.20h) {
+        half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
+        half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
+        half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb;
+        half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
+        half3 avgCross = 0.25h * (nL + nR + nD + nU);
+        half localEdge = abs(baseLuma - getLuma(avgCross));
+        half edgeGuard = (1.0h - smoothstep(0.20h, 0.55h, localEdge)) * (1.0h - centerCoC * 5.0h);
         half3 detail = clamp(base.rgb - avgCross, -0.14h, 0.14h);
         col += detail * half(u.sharpness * 1.20) * edgeGuard;
+    }
+
+    // Ekstraksi warna atmosfer timecyc aktif
+    half3 timecycTint = half3(1.0h);
+    half envLuma = 0.5h;
+    if (u.colorMod1 > 0.01 || u.colorMod2 > 0.01) {
+        constexpr float2 envUVs[6] = {
+            float2(0.20, 0.16), float2(0.50, 0.14), float2(0.80, 0.16),
+            float2(0.25, 0.36), float2(0.75, 0.36), float2(0.50, 0.68)
+        };
+        half3 envAccum = half3(0.0h);
+        half envLumaSum = 0.0h;
+        for (int i = 0; i < 6; i++) {
+            half3 sc = colorTex.sample(s, envUVs[i]).rgb;
+            half sl = getLuma(sc);
+            half w = (i < 3) ? 1.35h : 0.75h;
+            envAccum += sc * w;
+            envLumaSum += sl * w;
+        }
+        half totalW = 6.30h;
+        half3 avgEnv = envAccum / totalW;
+        envLuma = max(envLumaSum / totalW, 0.08h);
+
+        half3 rawTint = clamp(avgEnv / envLuma, half3(0.66h), half3(1.40h));
+        timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
     }
 
     // 4. ColorMod (Dynamic Timecyc Contrast & Atmosphere Reinforcement)
@@ -524,7 +534,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             g_aoIntensity, g_aoRadius, g_colorMod1, g_colorMod2,
             g_gradingIntensity, (float)w, (float)h, g_saturation,
             g_vignette, g_sharpness, g_tonemap, g_dofIntensity,
-            g_dofFocus, g_dofFar, 0.0f, 0.0f
+            g_dofFocus, g_dofFar, g_dofNear, 0.0f
         };
 
         if (runAOPass) {
@@ -577,6 +587,7 @@ extern "C" {
     __attribute__((visibility("default"))) void SetDOFIntensity(float val)      { g_dofIntensity = val; }
     __attribute__((visibility("default"))) void SetDOFFocus(float val)          { g_dofFocus = val; }
     __attribute__((visibility("default"))) void SetDOFFar(float val)            { g_dofFar = val; }
+    __attribute__((visibility("default"))) void SetDOFNear(float val)           { g_dofNear = val; }
     __attribute__((visibility("default"))) void SetColorMod1(float val)         { g_colorMod1 = val; }
     __attribute__((visibility("default"))) void SetColorMod2(float val)         { g_colorMod2 = val; }
     __attribute__((visibility("default"))) void SetGradingIntensity(float val)  { g_gradingIntensity = val; }
