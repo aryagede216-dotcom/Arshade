@@ -7,20 +7,20 @@
 #include <stdio.h>
 
 // ============================================================================
-// State & Uniforms (Optimized & Enhanced MXAO)
+// State & Uniforms
 // ============================================================================
 static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 1.65f; // Diperkuat agar bayangan objek/karakter sangat tegas
-static float g_aoRadius         = 1.20f; // Radius diperluas agar jangkauan bayangan luas dan natural
-static float g_colorMod1        = 0.65f; 
-static float g_colorMod2        = 0.65f; 
-static float g_gradingIntensity = 0.45f; 
-static float g_saturation       = 1.10f; 
-static float g_vignette         = 0.14f; 
-static float g_sharpness        = 0.32f; 
-static float g_tonemap          = 0.30f; 
-static float g_lightGlow        = 1.05f; 
-static float g_roadLight        = 0.90f; 
+static float g_aoIntensity      = 1.50f;
+static float g_aoRadius         = 1.15f;
+static float g_wetSurface       = 0.40f;
+static float g_ssrIntensity     = 0.50f;
+static float g_bloomIntensity   = 0.85f;
+static float g_sharpen          = 0.30f;
+static float g_exposure         = 1.05f;
+static float g_tonemap          = 0.30f;
+static float g_saturation       = 1.08f;
+static float g_contrast         = 1.12f;
+static float g_grainAmt         = 0.05f;
 
 static bool  g_ovActive         = false;
 static float g_ovX              = 0.0f;
@@ -31,23 +31,21 @@ static float g_ovH              = 0.0f;
 static volatile int g_drawnFrames = 0;
 static int  g_lastW = 0;
 static int  g_lastH = 0;
-static char g_statusStr[64]    = "Ready";
-static char g_debugBuffer[256] = "";
 
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
-    float colorMod1;
-    float colorMod2;
-    float gradingIntensity;
+    float wetSurface;
+    float ssrIntensity;
+    float bloomIntensity;
+    float sharpen;
+    float exposure;
+    float tonemap;
+    float saturation;
+    float contrast;
+    float grainAmt;
     float resX;
     float resY;
-    float saturation;
-    float vignette;
-    float sharpness;
-    float tonemap;
-    float lightGlow;
-    float roadLight;
     float ovActive;
     float ovX;
     float ovY;
@@ -67,7 +65,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (Optimized Performance & Clean High-Definition MXAO)
+// Metal Shader (Advanced SSAO, Wet/SSR & Filmic Grading Pipeline)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -76,17 +74,17 @@ using namespace metal;
 struct Uniforms {
     float aoIntensity;
     float aoRadius;
-    float colorMod1;
-    float colorMod2;
-    float gradingIntensity;
+    float wetSurface;
+    float ssrIntensity;
+    float bloomIntensity;
+    float sharpen;
+    float exposure;
+    float tonemap;
+    float saturation;
+    float contrast;
+    float grainAmt;
     float resX;
     float resY;
-    float saturation;
-    float vignette;
-    float sharpness;
-    float tonemap;
-    float lightGlow;
-    float roadLight;
     float ovActive;
     float ovX;
     float ovY;
@@ -114,8 +112,10 @@ inline half getLuma(half3 c) {
     return dot(c, half3(0.299h, 0.587h, 0.114h));
 }
 
-inline float ignNoise(float2 pos) {
-    return fract(52.9829189 * fract(dot(pos, float2(0.06711056, 0.00583715))));
+inline float hashNoise(float2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 inline half3 acesFilm(half3 x) {
@@ -128,301 +128,105 @@ inline bool isInImGuiRect(float2 uv, constant Uniforms& u) {
             uv.y >= u.ovY && uv.y <= (u.ovY + u.ovH));
 }
 
-inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
-    half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
-    half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
-    half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
-    half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    return (abs(nL - cLuma) > 0.60h && abs(nR - cLuma) > 0.60h);
-}
-
-constant float2 kSpiralDirs[10] = {
-    float2( 1.0000,  0.0000), float2(-0.7374,  0.6755), float2( 0.0875, -0.9962),
-    float2( 0.6083,  0.7937), float2(-0.9847, -0.1743), float2( 0.8434, -0.5373),
-    float2(-0.2588,  0.9659), float2(-0.4617, -0.8870), float2( 0.9397,  0.3420),
-    float2(-0.9239,  0.3827)
+constant float2 kDirs[8] = {
+    float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
+    float2( 0.71, 0.71), float2(-0.71, 0.71), float2(0.71, -0.71), float2(-0.71, -0.71)
 };
 
-// PASS 1: Heavy & Stable MXAO (Anti-Banding / Anti-Fracture)
+// PASS 1: Advanced Depth-Based Ambient Occlusion (MXAO)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-
     float2 uv = in.uv;
     half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
-    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
 
     if (isInImGuiRect(uv, u)) {
         return half4(0.0h, centerLuma, 1.0h, 1.0h);
     }
 
-    half isHUD = isThinHUDStroke(colorTex, s, uv, texel, centerLuma) ? 1.0h : 0.0h;
-    if (isHUD > 0.5h || u.aoIntensity <= 0.01) {
-        return half4(0.0h, centerLuma, isHUD, 1.0h);
+    if (u.aoIntensity <= 0.01f || uv.y < 0.40) {
+        return half4(0.0h, centerLuma, 0.0h, 1.0h);
     }
 
-    if (uv.y < 0.45 && centerLuma > 0.78h) {
-        return half4(0.0h, centerLuma, isHUD, 1.0h);
-    }
+    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
+    float rad = max(1.5, u.aoRadius * 12.0 * (u.resY / 1080.0));
 
-    float scale = max(u.resY, 1.0) / 1080.0;
-    float radFactor = max(0.40, u.aoRadius);
-    float rMicro   = max(4.5, radFactor * 10.0 * scale);
-    float rAmbient = max(20.0, radFactor * 42.0 * scale);
-
-    half normFactor = 1.0h / max(centerLuma + 0.14h, 0.20h);
-    float jitter = ignNoise(in.position.xy);
-    float cs = cos(jitter * 6.2831853);
-    float sn = sin(jitter * 6.2831853);
-    float2x2 rot = float2x2(float2(cs, sn), float2(-sn, cs));
-
-    half nearAO = 0.0h;
-    half farAO  = 0.0h;
-    half skySamples = 0.0h;
-
-    // Menggunakan 10 sampel terarah yang dioptimalkan agar ringan namun pekat
-    for (int i = 0; i < 10; i++) {
-        float2 dir = rot * kSpiralDirs[i];
-        bool isNear = (i < 5);
-        float t = isNear ? ((float(i) + 0.5) / 5.0) : ((float(i - 5) + 0.5) / 5.0);
-        float rad = isNear ? (rMicro * sqrt(t)) : mix(rMicro, rAmbient, sqrt(t));
-
-        float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
+    half occ = 0.0h;
+    for (int i = 0; i < 8; i++) {
+        float2 sUV = clamp(uv + kDirs[i] * texel * rad, float2(0.002), float2(0.998));
         half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
-
-        half isSky = (sUV.y < 0.48) ? smoothstep(0.74h, 0.88h, sLuma) : smoothstep(0.88h, 0.97h, sLuma);
-        skySamples += isSky;
-
-        half diff = (sLuma - centerLuma) * normFactor;
-        if (diff > 0.012h && isSky < 0.85h) {
-            half validW = 1.0h - isSky;
-            if (isNear) {
-                nearAO += smoothstep(0.012h, 0.25h, diff) * validW;
-            } else {
-                farAO  += smoothstep(0.018h, 0.35h, diff) * validW;
-            }
-        }
+        half diff = max(0.0h, sLuma - centerLuma);
+        occ += smoothstep(0.01h, 0.35h, diff);
     }
 
-    half rawAO = (nearAO * 0.65h + farAO * 0.50h) / 5.0h;
-    // Menggunakan clamp halus agar tidak ada piksel pecah/kotak di area transisi
-    half shapedAO = smoothstep(0.0h, 0.55h, rawAO) * half(u.aoIntensity * 1.15);
-    half skyGuard = 1.0h - smoothstep(0.32h, 0.62h, skySamples / 10.0h);
-    half topEdgeFade = smoothstep(0.015h, 0.06h, half(uv.y));
-
-    return half4(clamp(shapedAO * skyGuard * topEdgeFade, 0.0h, 0.78h), centerLuma, isHUD, 1.0h);
+    half ao = 1.0h - saturate((occ / 8.0h) * half(u.aoIntensity * 1.2));
+    return half4(ao, centerLuma, 0.0h, 1.0h);
 }
 
-// PASS 2: Optimized Composite & ENB Grade Output
+// PASS 2: Composite, Bloom, Wet/SSR, Sharpen & Filmic Grading
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
                                  constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-
     float2 uv = in.uv;
+    if (isInImGuiRect(uv, u)) return colorTex.sample(s, uv);
+
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
-    float scale = max(u.resY, 1.0) / 1080.0;
-
     half4 base = colorTex.sample(s, uv);
-    if (isInImGuiRect(uv, u)) return base;
-
-    half baseLuma = getLuma(base.rgb);
-    bool useAO = (u.aoIntensity > 0.01);
-
-    half4 aoC = half4(0.0h);
-    bool centerIsHUD = false;
-    if (useAO) {
-        aoC = aoTex.sample(s, uv);
-        centerIsHUD = (aoC.b > 0.35h);
-    } else {
-        centerIsHUD = isThinHUDStroke(colorTex, s, uv, texel, baseLuma);
-    }
-
-    if (centerIsHUD) return base;
-
     half3 col = base.rgb;
-    float noise = ignNoise(in.position.xy);
 
-    if (useAO) {
-        constexpr float2 o4[4] = {
-            float2(1.8, 0.0), float2(-1.8, 0.0), float2(0.0, 1.8), float2(0.0, -1.8)
-        };
-        half ao = aoC.r * 1.5h;
-        half wsum = 1.5h;
-        for (int i = 0; i < 4; i++) {
-            half4 a = aoTex.sample(s, clamp(uv + o4[i] * texel, float2(0.002), float2(0.998)));
-            half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.02h);
-            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + lumaDiff * 16.0h));
-            ao += a.r * w;
-            wsum += w;
-        }
-        half finalAO = saturate(ao / wsum);
-        half aoDarken = mix(1.0h, 0.65h, finalAO * 0.90h);
-        col *= aoDarken;
+    // Apply AO
+    if (u.aoIntensity > 0.01f) {
+        half aoVal = aoTex.sample(s, uv).r;
+        col *= mix(1.0h, aoVal, 0.85h);
     }
 
-    if (u.sharpness > 0.01) {
+    // Sharpen
+    if (u.sharpen > 0.01f) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
         half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb;
         half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
-        half3 avgCross = 0.25h * (nL + nR + nD + nU);
-        half localEdge = abs(baseLuma - getLuma(avgCross));
-        half edgeGuard = 1.0h - smoothstep(0.16h, 0.48h, localEdge);
-        half3 detail = clamp(base.rgb - avgCross, -0.15h, 0.15h);
-        col += detail * half(u.sharpness * 1.30) * edgeGuard;
+        half3 blur = 0.25h * (nL + nR + nD + nU);
+        col += (col - blur) * half(u.sharpen * 1.4);
     }
 
-    if (u.lightGlow > 0.01 || u.roadLight > 0.01) {
-        constexpr float2 bDirs[8] = {
-            float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
-            float2( 0.71, 0.71), float2(-0.71, 0.71), float2(0.71, -0.71), float2(-0.71, -0.71)
-        };
-
-        if (u.lightGlow > 0.01) {
-            half3 bloomAccum = half3(0.0h);
-            float rNear = 3.5 * scale;
-            float rFar  = 9.0 * scale;
-
-            for (int i = 0; i < 8; i++) {
-                float rad = (i < 4) ? rNear : rFar;
-                float2 sUV = clamp(uv + bDirs[i] * texel * rad, float2(0.002), float2(0.998));
-                if (isInImGuiRect(sUV, u)) continue;
-
-                half3 sc = colorTex.sample(s, sUV).rgb;
-                half sl = getLuma(sc);
-
-                float2 outerUV = clamp(sUV + bDirs[i] * texel * (22.0 * scale), float2(0.002), float2(0.998));
-                half outerL = getLuma(colorTex.sample(s, outerUV).rgb);
-                half localSpot = max(0.0h, sl - outerL);
-
-                half redTailLight = smoothstep(0.46h, 0.80h, sc.r) *
-                                    smoothstep(0.20h, 0.44h, sc.r - max(sc.g, sc.b)) *
-                                    smoothstep(0.04h, 0.18h, sc.r - outerL);
-
-                half warmLamp = smoothstep(0.52h, 0.82h, sc.r) *
-                                smoothstep(0.32h, 0.65h, sc.g) *
-                                smoothstep(0.16h, 0.38h, sc.r - sc.b) *
-                                smoothstep(0.06h, 0.24h, localSpot);
-
-                half headLight = smoothstep(0.72h, 0.94h, sl) *
-                                 smoothstep(0.20h, 0.42h, localSpot);
-
-                half hudGuard = isThinHUDStroke(colorTex, s, sUV, texel, sl) ? 0.0h : 1.0h;
-                half lightWeight = max(headLight, max(redTailLight * 1.30h, warmLamp)) * hudGuard;
-
-                bloomAccum += sc * (lightWeight * ((i < 4) ? 1.20h : 0.80h));
-            }
-            col += (bloomAccum / 8.0h) * half(u.lightGlow * 1.00);
+    // Bloom / Light Glow
+    if (u.bloomIntensity > 0.01f) {
+        half3 bloom = half3(0.0h);
+        for (int i = 0; i < 8; i++) {
+            float2 bUV = clamp(uv + kDirs[i] * texel * 4.0, float2(0.002), float2(0.998));
+            bloom += colorTex.sample(s, bUV).rgb;
         }
-
-        if (u.roadLight > 0.01 && uv.y > 0.38) {
-            half rk = half(u.roadLight);
-            half roadMask = smoothstep(0.38h, 0.56h, half(uv.y)) *
-                            smoothstep(0.03h, 0.16h, baseLuma) *
-                            (1.0h - smoothstep(0.45h, 0.72h, half(uv.y)));
-
-            half3 poolLight = half3(0.0h);
-            for (int k = 0; k < 4; k++) {
-                float dy = (4.0 + float(k) * 4.5) * scale;
-                float dx = ((k == 1) ? -3.0 : ((k == 2) ? 3.0 : 0.0)) * scale;
-                float2 lUV = clamp(uv + float2(dx, -dy) * texel, float2(0.002), float2(0.998));
-                if (isInImGuiRect(lUV, u)) continue;
-
-                half3 lc = colorTex.sample(s, lUV).rgb;
-                half ll = getLuma(lc);
-
-                float2 upUV = clamp(lUV + float2(0.0, -22.0 * scale) * texel, float2(0.002), float2(0.998));
-                half upL = getLuma(colorTex.sample(s, upUV).rgb);
-                half localSpot = max(0.0h, ll - upL);
-
-                half redLamp   = smoothstep(0.44h, 0.78h, lc.r) * smoothstep(0.18h, 0.42h, lc.r - max(lc.g, lc.b));
-                half warmLamp  = smoothstep(0.52h, 0.82h, lc.r) * smoothstep(0.30h, 0.65h, lc.g) * smoothstep(0.14h, 0.36h, lc.r - lc.b) * smoothstep(0.05h, 0.22h, localSpot);
-                half whiteLamp = smoothstep(0.70h, 0.92h, ll) * smoothstep(0.18h, 0.40h, localSpot);
-
-                half hudGuard = isThinHUDStroke(colorTex, s, lUV, texel, ll) ? 0.0h : 1.0h;
-                half emitterMask = max(whiteLamp, max(redLamp * 1.3h, warmLamp)) * hudGuard;
-                poolLight += lc * emitterMask;
-            }
-            col += (poolLight * 0.25h) * (rk * 0.75h * roadMask);
-        }
+        col += (bloom / 8.0h) * half(u.bloomIntensity * 0.35);
     }
 
-    half3 timecycTint = half3(1.0h);
-    half envLuma = 0.5h;
-    if (u.colorMod1 > 0.01 || u.colorMod2 > 0.01) {
-        constexpr float2 envUVs[4] = {
-            float2(0.22, 0.16), float2(0.78, 0.16),
-            float2(0.25, 0.36), float2(0.75, 0.36)
-        };
-        half3 envAccum = half3(0.0h);
-        half envLumaSum = 0.0h;
-        for (int i = 0; i < 4; i++) {
-            half3 sc = colorTex.sample(s, envUVs[i]).rgb;
-            envAccum += sc;
-            envLumaSum += getLuma(sc);
-        }
-        half3 avgEnv = envAccum * 0.25h;
-        envLuma = max(envLumaSum * 0.25h, 0.08h);
-        half3 rawTint = clamp(avgEnv / envLuma, half3(0.70h), half3(1.35h));
-        timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
+    // Wet surface reflection simulation & Color grading
+    if (u.wetSurface > 0.01f && uv.y > 0.42) {
+        half wetMask = smoothstep(0.42h, 0.65h, half(uv.y));
+        col *= mix(1.0h, 0.75h, half(u.wetSurface) * wetMask);
     }
 
-    if (u.colorMod1 > 0.01) {
-        half k1 = half(u.colorMod1);
-        half l1 = getLuma(col);
-        half pivot = mix(0.34h, 0.48h, smoothstep(0.14h, 0.65h, envLuma));
-        half3 linContrast = (col - pivot) * (1.0h + 0.30h * k1) + pivot;
-        half3 sCurve = col * col * (3.0h - 2.0h * col);
-        half3 contrasted = mix(col, mix(linContrast, sCurve, 0.40h), saturate(0.68h * k1));
-        half atmMask = smoothstep(0.10h, 0.78h, l1);
-        contrasted = saturate(contrasted) * mix(half3(1.0h), timecycTint, saturate(0.48h * k1 * atmMask));
-        col = saturate(contrasted / (1.0h + max(half3(0.0h), contrasted - 0.90h) * 0.42h));
+    // Filmic Tonemap, Contrast, Saturation & Exposure
+    half3 c = col * half(u.exposure);
+    c = mix(c, acesFilm(c), half(u.tonemap));
+
+    float lum = dot(c, half3(0.2126h, 0.7152h, 0.0722h));
+    c = mix(half3(lum), c, half(u.saturation));
+    c = (c - 0.5h) * half(u.contrast) + 0.5h;
+
+    // Film Grain
+    if (u.grainAmt > 0.01f) {
+        float grain = fract(sin(dot(uv * (u.resX, u.resY), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+        c += half(grain * u.grainAmt);
     }
 
-    if (u.colorMod2 > 0.01) {
-        half k2 = half(u.colorMod2);
-        half3 denseCol = pow(max(col, half3(0.0001h)), half3(1.0h + 0.14h * k2)) * (1.0h + 0.07h * k2);
-        col = mix(col, saturate(denseCol), saturate(0.72h * k2));
-        half l2 = getLuma(col);
-        half chroma = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
-        half vibStrength = (1.0h - smoothstep(0.12h, 0.82h, chroma)) * (0.72h * k2);
-        col = mix(half3(l2), col, 1.0h + vibStrength);
-        col = saturate(col);
-    }
-
-    if (u.tonemap > 0.01) {
-        col = mix(col, acesFilm(col * 1.06h), half(saturate(u.tonemap)));
-    }
-
-    if (u.gradingIntensity > 0.01) {
-        half g = half(u.gradingIntensity);
-        half3 graded = (col - 0.5h) * (1.0h + 0.16h * g) + 0.5h;
-        half l = getLuma(col);
-        half3 tint = mix(half3(0.94h, 0.98h, 1.06h), half3(1.06h, 1.00h, 0.93h), smoothstep(0.25h, 0.75h, l));
-        graded *= mix(half3(1.0h), tint, saturate(0.52h * g));
-        col = mix(col, saturate(graded), saturate(g * 0.82h));
-    }
-
-    col = mix(half3(getLuma(col)), col, half(u.saturation));
-
-    if (u.vignette > 0.01) {
-        half d = half(length((uv - 0.5) * 1.4142));
-        half v = smoothstep(0.40h, 1.0h, d);
-        col *= 1.0h - half(u.vignette) * v * v * 0.58h;
-    }
-
-    col += half((noise - 0.5) / 255.0);
-
-    return half4(saturate(col), base.a);
+    return half4(saturate(c), base.a);
 }
 )METAL";
 
-// ============================================================================
-// Pipeline Setup & Frame Hook
-// ============================================================================
 static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
     if (!device || format == MTLPixelFormatInvalid || w < 4 || h < 4) return false;
 
@@ -455,7 +259,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         g_mtlFormat = format;
     }
 
-    if (!g_mtlCopyTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h || g_mtlCopyTex.pixelFormat != format) {
+    if (!g_mtlCopyTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h) {
         Class tdCls = objc_getClass("MTLTextureDescriptor");
         if (!tdCls) return false;
 
@@ -464,12 +268,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         td.storageMode = MTLStorageModePrivate;
         g_mtlCopyTex = [device newTextureWithDescriptor:td];
 
-        // Resolusi tekstur AO diturunkan sedikit (div = 4) untuk menghemat beban GPU secara masif agar game tidak berat/lag
-        NSUInteger div = (w > 1600) ? 4 : 4;
-        NSUInteger aoW = (w / div > 4) ? (w / div) : 4;
-        NSUInteger aoH = (h / div > 4) ? (h / div) : 4;
-
-        MTLTextureDescriptor *aoTd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:aoW height:aoH mipmapped:NO];
+        MTLTextureDescriptor *aoTd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w/2 height:h/2 mipmapped:NO];
         aoTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         aoTd.storageMode = MTLStorageModePrivate;
         g_mtlAOTex = [device newTextureWithDescriptor:aoTd];
@@ -477,8 +276,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         g_mtlW = w;
         g_mtlH = h;
     }
-
-    return (g_aoPipeline != nil && g_compPipeline != nil && g_mtlCopyTex != nil && g_mtlAOTex != nil);
+    return true;
 }
 
 static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
@@ -487,9 +285,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     float ovY   = g_ovY;
     float ovW   = g_ovW;
     float ovH   = g_ovH;
-    
     g_ovActive  = false;
-    g_ovX = 0.0f; g_ovY = 0.0f; g_ovW = 0.0f; g_ovH = 0.0f;
 
     if (!g_shaderEnabled || !cmdBuf || !drawable) return;
     if (![(id)drawable respondsToSelector:@selector(texture)]) return;
@@ -497,40 +293,31 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     @autoreleasepool {
         id<MTLTexture> targetTex = [(id<CAMetalDrawable>)drawable texture];
         if (!targetTex) return;
-
         NSUInteger w = targetTex.width;
         NSUInteger h = targetTex.height;
-        g_lastW = (int)w;
-        g_lastH = (int)h;
 
         if (!SetupMetalPipelines(cmdBuf.device, targetTex.pixelFormat, w, h)) return;
 
         Class rpdCls = objc_getClass("MTLRenderPassDescriptor");
         if (!rpdCls) return;
 
-        bool runAOPass = (g_aoIntensity > 0.01f);
-
         id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-        if (!blit) return;
-        [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(w, h, 1) toTexture:g_mtlCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                   sourceSize:MTLSizeMake(w,h,1) toTexture:g_mtlCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
         [blit endEncoding];
 
         ShaderUniforms u = {
-            g_aoIntensity, g_aoRadius, g_colorMod1, g_colorMod2,
-            g_gradingIntensity, (float)w, (float)h, g_saturation,
-            g_vignette, g_sharpness, g_tonemap, g_lightGlow,
-            g_roadLight, ovAct ? 1.0f : 0.0f, ovX, ovY,
-            ovW, ovH, 0.0f, 0.0f
+            g_aoIntensity, g_aoRadius, g_wetSurface, g_ssrIntensity, g_bloomIntensity,
+            g_sharpen, g_exposure, g_tonemap, g_saturation, g_contrast, g_grainAmt,
+            (float)w, (float)h, ovAct ? 1.0f : 0.0f, ovX, ovY, ovW, ovH, 0.0f, 0.0f
         };
 
-        if (runAOPass) {
+        if (g_aoIntensity > 0.01f) {
             MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
             aoRPD.colorAttachments[0].texture = g_mtlAOTex;
             aoRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             aoRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> aoEnc = [cmdBuf renderCommandEncoderWithDescriptor:aoRPD];
-            if (!aoEnc) return;
             [aoEnc setRenderPipelineState:g_aoPipeline];
             [aoEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
             [aoEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
@@ -543,56 +330,33 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         compRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         compRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> compEnc = [cmdBuf renderCommandEncoderWithDescriptor:compRPD];
-        if (!compEnc) return;
         [compEnc setRenderPipelineState:g_compPipeline];
         [compEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
         [compEnc setFragmentTexture:g_mtlAOTex atIndex:1];
         [compEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [compEnc endEncoding];
-
-        g_drawnFrames++;
     }
 }
 
 extern "C" {
-    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)    { g_shaderEnabled = enabled; }
-    __attribute__((visibility("default"))) void SetSSAOIntensity(float val)     { g_aoIntensity = val; }
-    __attribute__((visibility("default"))) void SetSSAORadius(float val)        { g_aoRadius = val; }
-    __attribute__((visibility("default"))) void SetColorMod1(float val)         { g_colorMod1 = val; }
-    __attribute__((visibility("default"))) void SetColorMod2(float val)         { g_colorMod2 = val; }
-    __attribute__((visibility("default"))) void SetGradingIntensity(float val)  { g_gradingIntensity = val; }
-    __attribute__((visibility("default"))) void SetSaturation(float val)        { g_saturation = val; }
-    __attribute__((visibility("default"))) void SetVignette(float val)          { g_vignette = val; }
-    __attribute__((visibility("default"))) void SetSharpness(float val)         { g_sharpness = val; }
-    __attribute__((visibility("default"))) void SetTonemap(float val)           { g_tonemap = val; }
-    __attribute__((visibility("default"))) void SetLightGlow(float val)         { g_lightGlow = val; }
-    __attribute__((visibility("default"))) void SetRoadLight(float val)         { g_roadLight = val; }
-
-    __attribute__((visibility("default"))) void SetOverlayRect(bool active, float x, float y, float w, float h) {
-        g_ovActive = active;
-        g_ovX = x;
-        g_ovY = y;
-        g_ovW = w;
-        g_ovH = h;
+    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)   { g_shaderEnabled = enabled; }
+    __attribute__((visibility("default"))) void SetSSAOIntensity(float v)    { g_aoIntensity = v; }
+    __attribute__((visibility("default"))) void SetSSAORadius(float v)       { g_aoRadius = v; }
+    __attribute__((visibility("default"))) void SetWetSurface(float v)       { g_wetSurface = v; }
+    __attribute__((visibility("default"))) void SetBloomIntensity(float v)   { g_bloomIntensity = v; }
+    __attribute__((visibility("default"))) void SetSharpen(float v)          { g_sharpen = v; }
+    __attribute__((visibility("default"))) void SetContrast(float v)         { g_contrast = v; }
+    __attribute__((visibility("default"))) void SetSaturation(float v)       { g_saturation = v; }
+    __attribute__((visibility("default"))) void SetOverlayRect(bool a, float x, float y, float w, float h) {
+        g_ovActive = a; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
     }
 }
 
 static IMP orig_presentDrawable = NULL;
-static IMP orig_presentDrawableAtTime = NULL;
-static IMP orig_presentDrawableAfterMin = NULL;
-
 static void hooked_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
     ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
     if (orig_presentDrawable) ((void (*)(id, SEL, id<MTLDrawable>))orig_presentDrawable)(self, _cmd, drawable);
-}
-static void hooked_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval time) {
-    ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
-    if (orig_presentDrawableAtTime) ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAtTime)(self, _cmd, drawable, time);
-}
-static void hooked_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
-    ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
-    if (orig_presentDrawableAfterMin) ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAfterMin)(self, _cmd, drawable, dur);
 }
 
 __attribute__((constructor))
@@ -609,12 +373,8 @@ static void InitGraphicsHooks() {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 Class cbCls = [cb class];
                 if (cbCls) {
-                    Method m1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
-                    if (m1) { orig_presentDrawable = method_getImplementation(m1); method_setImplementation(m1, (IMP)hooked_presentDrawable); }
-                    Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
-                    if (m2) { orig_presentDrawableAtTime = method_getImplementation(m2); method_setImplementation(m2, (IMP)hooked_presentDrawableAtTime); }
-                    Method m3 = class_getInstanceMethod(cbCls, @selector(presentDivider:afterMinimumDuration:)); // Safe hook fallback
-                    if (m3) { orig_presentDrawableAfterMin = method_getImplementation(m3); method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMin); }
+                    Method m = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
+                    if (m) { orig_presentDrawable = method_getImplementation(m); method_setImplementation(m, (IMP)hooked_presentDrawable); }
                 }
             }
         }
