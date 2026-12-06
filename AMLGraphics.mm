@@ -11,18 +11,20 @@ static GLuint gVBO = 0;
 static GLint gTexWidth = 0;
 static GLint gTexHeight = 0;
 
-// Variabel kontrol yang terhubung langsung ke Lua FFI
+// Variabel kontrol yang terhubung ke Lua FFI
 static bool  gAMLEnabled  = false;
-static float gAMLVibrance = 0.55f;
-static float gAMLBloom    = 0.40f;
-static float gAMLContrast = 1.14f;
-static float gAMLSharpen  = 0.30f;
-static float gAMLWarmth   = 0.35f;
+static float gAMLVibrance = 0.65f;
+static float gAMLBloom    = 0.45f;
+static float gAMLContrast = 1.16f;
+static float gAMLSharpen  = 0.35f;
+static float gAMLWarmth   = 0.40f;
+
+static bool  gOverlayActive = false;
+static float gOverlayX = 0.0f, gOverlayY = 0.0f, gOverlayW = 0.0f, gOverlayH = 0.0f;
 
 typedef void (*PFN_glBindVertexArrayOES)(GLuint array);
 static PFN_glBindVertexArrayOES pfnBindVertexArrayOES = NULL;
 
-// Ekspor fungsi C untuk LuaJIT ffi.C
 extern "C" {
     __attribute__((visibility("default"))) void SetAMLEnabled(bool enabled) {
         gAMLEnabled = enabled;
@@ -41,6 +43,13 @@ extern "C" {
     }
     __attribute__((visibility("default"))) void SetAMLWarmth(float v) {
         gAMLWarmth = v;
+    }
+    __attribute__((visibility("default"))) void SetAMLOverlayRect(bool active, float x, float y, float w, float h) {
+        gOverlayActive = active;
+        gOverlayX = x;
+        gOverlayY = y;
+        gOverlayW = w;
+        gOverlayH = h;
     }
 }
 
@@ -63,12 +72,14 @@ uniform float uBloom;
 uniform float uContrast;
 uniform float uSharpen;
 uniform float uWarmth;
+uniform vec4 uOverlayRect;
+uniform float uOverlayActive;
 varying vec2 vUV;
 
 vec3 sampleBloom(vec2 uv, vec2 texel, float strength) {
     if (strength <= 0.001) return vec3(0.0);
     vec3 sum = vec3(0.0);
-    float spread = 3.0;
+    float spread = 3.5;
     vec2 offsets[8];
     offsets[0] = vec2(-1.0, -1.0) * texel * spread;
     offsets[1] = vec2( 0.0, -1.0) * texel * spread;
@@ -82,7 +93,7 @@ vec3 sampleBloom(vec2 uv, vec2 texel, float strength) {
     for (int i = 0; i < 8; i++) {
         vec3 c = texture2D(uScreenTex, clamp(uv + offsets[i], 0.001, 0.999)).rgb;
         float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        float weight = smoothstep(0.55, 0.95, luma);
+        float weight = smoothstep(0.50, 0.92, luma);
         sum += c * weight;
     }
     return (sum / 8.0) * strength;
@@ -109,7 +120,16 @@ vec3 applyVibrance(vec3 color, float vib) {
 void main() {
     vec3 baseColor = texture2D(uScreenTex, vUV).rgb;
 
-    // 1. Sharpening detail tekstur
+    // Jangan ubah warna area jendela menu ImGui agar tetap jernih dibaca
+    if (uOverlayActive > 0.5) {
+        if (vUV.x >= uOverlayRect.x && vUV.x <= (uOverlayRect.x + uOverlayRect.z) &&
+            vUV.y >= uOverlayRect.y && vUV.y <= (uOverlayRect.y + uOverlayRect.w)) {
+            gl_FragColor = vec4(baseColor, 1.0);
+            return;
+        }
+    }
+
+    // 1. Sharpening tekstur jalan & bangunan
     vec3 color = applySharpen(baseColor, vUV, uTexelSize, uSharpen);
 
     // 2. Radiosity / Sky Bloom ala AML
@@ -118,13 +138,13 @@ void main() {
     // 3. Vibrance ala Colorcycle
     color = applyVibrance(color, uVibrance);
 
-    // 4. Contrast
+    // 4. Filmic Contrast
     color = (color - 0.5) * uContrast + 0.5;
 
-    // 5. SkyGfx Sun Warmth
-    color.r *= (1.0 + uWarmth * 0.10);
-    color.g *= (1.0 + uWarmth * 0.03);
-    color.b *= (1.0 - uWarmth * 0.04);
+    // 5. SkyGfx Sun Warmth & Sky Tint
+    color.r *= (1.0 + uWarmth * 0.14);
+    color.g *= (1.0 + uWarmth * 0.04);
+    color.b *= (1.0 - uWarmth * 0.05);
 
     gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
 }
@@ -199,9 +219,21 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
     if (gAMLEnabled) {
         [EAGLContext setCurrentContext:self];
 
+        // Ambil dimensi dari Color Attachment 0 milik Framebuffer yang sedang aktif
         GLint width = 0, height = 0;
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &width);
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &height);
+        GLint prevRB = 0;
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRB);
+
+        GLint attachType = 0, attachName = 0;
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachType);
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachName);
+
+        if (attachType == GL_RENDERBUFFER && attachName != 0) {
+            glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)attachName);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &width);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &height);
+            glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prevRB);
+        }
 
         GLint prevViewport[4] = {0};
         glGetIntegerv(GL_VIEWPORT, prevViewport);
@@ -248,6 +280,8 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
                 glUniform1f(glGetUniformLocation(gProgram, "uContrast"), gAMLContrast);
                 glUniform1f(glGetUniformLocation(gProgram, "uSharpen"), gAMLSharpen);
                 glUniform1f(glGetUniformLocation(gProgram, "uWarmth"), gAMLWarmth);
+                glUniform4f(glGetUniformLocation(gProgram, "uOverlayRect"), gOverlayX, gOverlayY, gOverlayW, gOverlayH);
+                glUniform1f(glGetUniformLocation(gProgram, "uOverlayActive"), gOverlayActive ? 1.0f : 0.0f);
 
                 glBindBuffer(GL_ARRAY_BUFFER, gVBO);
                 glEnableVertexAttribArray(0);
