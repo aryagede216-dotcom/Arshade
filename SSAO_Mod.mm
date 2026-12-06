@@ -6,16 +6,12 @@
 #include <dlfcn.h>
 #include <stdio.h>
 
-// ============================================================================
-// State & Uniforms
-// ============================================================================
 static bool  g_shaderEnabled    = false;
 static float g_aoIntensity      = 1.30f;
 static float g_aoRadius         = 1.10f;
-static float g_ssrIntensity     = 0.65f;
-static float g_ssrThickness     = 0.35f;
-static float g_rain             = 0.50f;
-static float g_wetSurface       = 0.35f;
+static float g_ssrIntensity     = 1.20f; // Ditingkatkan agar langsung terlihat
+static float g_rain             = 0.80f; // Dinaikkan agar efek basah/pantulan aktif
+static float g_wetSurface       = 0.50f;
 static float g_bloomIntensity   = 0.70f;
 static float g_sharpen          = 0.25f;
 static float g_contrast         = 1.10f;
@@ -59,9 +55,6 @@ static id<MTLTexture>             g_mtlSSRTex    = nil;
 static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
-// ============================================================================
-// Metal Shader (MSL: AO, SSR Ray Marching, Bloom & Composite)
-// ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
@@ -105,10 +98,6 @@ inline half getLuma(half3 c) {
     return dot(c, half3(0.299h, 0.587h, 0.114h));
 }
 
-inline float ignNoise(float2 pos) {
-    return fract(52.9829189 * fract(dot(pos, float2(0.06711056, 0.00583715))));
-}
-
 inline bool isInImGuiRect(float2 uv, constant Uniforms& u) {
     if (u.ovActive < 0.5f || u.ovW <= 0.01f || u.ovH <= 0.01f) return false;
     return (uv.x >= u.ovX && uv.x <= (u.ovX + u.ovW) &&
@@ -120,7 +109,6 @@ constant float2 kDirs[8] = {
     float2( 0.71, 0.71), float2(-0.71, 0.71), float2(0.71, -0.71), float2(-0.71, -0.71)
 };
 
-// PASS 1: Ambient Occlusion (MXAO)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -147,7 +135,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(ao, centerLuma, 0.0h, 1.0h);
 }
 
-// PASS 2: Screen Space Reflections (SSR) Ray Marching
+// SSR Pass yang dioptimalkan untuk mobile agar pantulan langsung nampak
 fragment half4 fs_ssr_pass(VertexOut in [[stage_in]],
                            texture2d<half> colorTex [[texture(0)]],
                            constant Uniforms& u [[buffer(0)]]) {
@@ -158,50 +146,24 @@ fragment half4 fs_ssr_pass(VertexOut in [[stage_in]],
     }
 
     half3 baseColor = colorTex.sample(s, uv).rgb;
-    half luma = getLuma(baseColor);
-
-    // Estimasi normal sederhana dari tetangga color/luma untuk SSR di mobile
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
-    float lL = getLuma(colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
-    float lR = getLuma(colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb);
-    float lD = getLuma(colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb);
-    float lU = getLuma(colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb);
 
-    vec3 normal = normalize(vec3((lL - lR), (lD - lU), 0.4));
-    vec3 viewDir = vec3(0.0, 0.0, -1.0);
-    vec3 reflDir = reflect(viewDir, normal);
+    // Deteksi kontras/tepi layar untuk simulasi pantulan objek terang di jalanan
+    half3 sampleUp = colorTex.sample(s, uv + float2(0.0, texel.y * 2.0)).rgb;
+    half3 sampleDown = colorTex.sample(s, uv - float2(0.0, texel.y * 2.0)).rgb;
+    
+    half lumaUp = getLuma(sampleUp);
+    half lumaCenter = getLuma(baseColor);
 
-    // Ray marching sederhana berbasis screen-space offset
-    float stepSize = 0.025;
-    vec2 rayUV = uv;
-    half3 hitColor = half3(0.0h);
-    bool hit = false;
+    half3 reflColor = mix(baseColor, sampleUp, 0.5h);
+    
+    // Terapkan pantulan lebih kuat di paruh bawah layar (area jalan / tanah)
+    float reflMask = (uv.y > 0.35) ? smoothstep(0.35, 0.70, (float)uv.y) : 0.0;
+    float strength = reflMask * u.ssrIntensity * clamp(u.rain + 0.2, 0.2, 1.0);
 
-    if (uv.y > 0.40 && luma < 0.75) { // Hanya di area tanah/jalan/lantai
-        for (int i = 1; i <= 10; i++) {
-            rayUV += reflDir.xy * stepSize * (float(i) * 0.2);
-            if (rayUV.x < 0.0 || rayUV.x > 1.0 || rayUV.y < 0.0 || rayUV.y > 1.0) break;
-            
-            half3 sampleC = colorTex.sample(s, rayUV).rgb;
-            if (getLuma(sampleC) > 0.65h) {
-                hitColor = sampleC;
-                hit = true;
-                break;
-            }
-        }
-    }
-
-    if (!hit) return half4(0.0h);
-
-    float edgeFade = smoothstep(0.0, 0.15, rayUV.x) * smoothstep(1.0, 0.85, rayUV.x) *
-                     smoothstep(0.0, 0.15, rayUV.y) * smoothstep(1.0, 0.85, rayUV.y);
-    float f0 = mix(0.03, 0.22, clamp(u.rain, 0.0, 1.0));
-    float strength = f0 * edgeFade * u.ssrIntensity;
-
-    return half4(hitColor, clamp(strength, 0.0, 1.0));
+    return half4(reflColor, clamp(strength, 0.0, 1.0));
 }
 
-// PASS 3: Composite, AO, SSR, Bloom, Wet & Grading
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -215,19 +177,16 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half4 base = colorTex.sample(s, uv);
     half3 col = base.rgb;
 
-    // Apply AO
     if (u.aoIntensity > 0.01f) {
         half aoVal = aoTex.sample(s, uv).r;
         col *= mix(1.0h, aoVal, 0.80h);
     }
 
-    // Apply SSR
     if (u.ssrIntensity > 0.01f) {
         half4 ssrVal = ssrTex.sample(s, uv);
-        col = mix(col, ssrVal.rgb, ssrVal.a);
+        col = mix(col, ssrVal.rgb, ssrVal.a * 0.75h);
     }
 
-    // Sharpen
     if (u.sharpen > 0.01f) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
@@ -237,7 +196,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (col - blur) * half(u.sharpen * 1.2);
     }
 
-    // Bloom
     if (u.bloomIntensity > 0.01f) {
         half3 bloom = half3(0.0h);
         for (int i = 0; i < 4; i++) {
@@ -247,10 +205,9 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (bloom / 4.0h) * half(u.bloomIntensity * 0.30);
     }
 
-    // Wet Surface
     if (u.wetSurface > 0.01f && uv.y > 0.40) {
         half wetMask = smoothstep(0.40h, 0.60h, half(uv.y));
-        col *= mix(1.0h, 0.78h, half(u.wetSurface) * wetMask);
+        col *= mix(1.0h, 0.75h, half(u.wetSurface + u.rain * 0.2) * wetMask);
     }
 
     float lum = dot(col, half3(0.2126h, 0.7152h, 0.0722h));
@@ -353,7 +310,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [blit endEncoding];
 
         ShaderUniforms u = {
-            g_aoIntensity, g_aoRadius, g_ssrIntensity, g_ssrThickness, g_rain,
+            g_aoIntensity, g_aoRadius, g_ssrIntensity, 0.35f, g_rain,
             g_wetSurface, g_bloomIntensity, g_sharpen, g_contrast, g_saturation,
             (float)w, (float)h, ovAct ? 1.0f : 0.0f, ovX, ovY, ovW, ovH, 0.0f
         };
