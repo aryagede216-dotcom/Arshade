@@ -1,33 +1,40 @@
-name: Build iOS SSAO Dylib
+name: Build Arshade Dylibs
 
 on:
   push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
-    name: Build iOS SSAO Dylib
-    runs-on: macos-15-intel
+    runs-on: macos-latest
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Compile SSAO_Mod.dylib
         run: |
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang++ -std=c++17 -O2 -fobjc-arc -dynamiclib \
-            -arch arm64 \
-            -isysroot "$SDK_PATH" \
-            -mios-version-min=13.0 \
-            -framework Foundation \
-            -framework UIKit \
-            -framework Metal \
-            -framework QuartzCore \
+          xcrun -sdk iphoneos clang++ -std=c++14 -arch arm64 -dynamiclib \
+            -miphoneos-version-min=12.0 -fobjc-arc -O3 \
+            -install_name @executable_path/SSAO_Mod.dylib \
+            -framework Foundation -framework UIKit -framework OpenGLES -framework QuartzCore -framework CoreGraphics \
             SSAO_Mod.mm -o SSAO_Mod.dylib
+          codesign -f -s - SSAO_Mod.dylib
 
-      - name: Upload Dylib Artifact
+      - name: Compile AMLGraphics.dylib
+        run: |
+          xcrun -sdk iphoneos clang++ -std=c++14 -arch arm64 -dynamiclib \
+            -miphoneos-version-min=12.0 -fobjc-arc -O3 \
+            -install_name @executable_path/AMLGraphics.dylib \
+            -framework Foundation -framework UIKit -framework OpenGLES -framework QuartzCore -framework CoreGraphics \
+            AMLGraphics.mm -o AMLGraphics.dylib
+          codesign -f -s - AMLGraphics.dylib
+
+      - name: Upload Dylibs
         uses: actions/upload-artifact@v4
         with:
-          name: SSAO_Mod.dylib
-          path: SSAO_Mod.dylib
+          name: Arshade-Dylibs
+          path: |
+            SSAO_Mod.dylib
+            AMLGraphics.dylib
