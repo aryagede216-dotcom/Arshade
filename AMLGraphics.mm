@@ -3,6 +3,7 @@
 #import <OpenGLES/ES2/gl.h>
 #import <OpenGLES/ES2/glext.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 
 static GLuint gProgram = 0;
 static GLuint gScreenTex = 0;
@@ -10,7 +11,39 @@ static GLuint gVBO = 0;
 static GLint gTexWidth = 0;
 static GLint gTexHeight = 0;
 
-// Vertex Shader: Fullscreen Quad
+// Variabel kontrol yang terhubung langsung ke Lua FFI
+static bool  gAMLEnabled  = false;
+static float gAMLVibrance = 0.55f;
+static float gAMLBloom    = 0.40f;
+static float gAMLContrast = 1.14f;
+static float gAMLSharpen  = 0.30f;
+static float gAMLWarmth   = 0.35f;
+
+typedef void (*PFN_glBindVertexArrayOES)(GLuint array);
+static PFN_glBindVertexArrayOES pfnBindVertexArrayOES = NULL;
+
+// Ekspor fungsi C untuk LuaJIT ffi.C
+extern "C" {
+    __attribute__((visibility("default"))) void SetAMLEnabled(bool enabled) {
+        gAMLEnabled = enabled;
+    }
+    __attribute__((visibility("default"))) void SetAMLVibrance(float v) {
+        gAMLVibrance = v;
+    }
+    __attribute__((visibility("default"))) void SetAMLBloom(float v) {
+        gAMLBloom = v;
+    }
+    __attribute__((visibility("default"))) void SetAMLContrast(float v) {
+        gAMLContrast = v;
+    }
+    __attribute__((visibility("default"))) void SetAMLSharpen(float v) {
+        gAMLSharpen = v;
+    }
+    __attribute__((visibility("default"))) void SetAMLWarmth(float v) {
+        gAMLWarmth = v;
+    }
+}
+
 static const char *kVertexShader = R"(
 attribute vec2 aPos;
 attribute vec2 aUV;
@@ -21,32 +54,21 @@ void main() {
 }
 )";
 
-// Fragment Shader: AML-Style Post-Processing (ACES + Radiosity Bloom + Vibrance + Sharpen)
 static const char *kFragmentShader = R"(
 precision highp float;
 uniform sampler2D uScreenTex;
 uniform vec2 uTexelSize;
+uniform float uVibrance;
+uniform float uBloom;
+uniform float uContrast;
+uniform float uSharpen;
+uniform float uWarmth;
 varying vec2 vUV;
 
-// Pengaturan Intensitas Grafis (Bisa disesuaikan)
-const float BLOOM_STRENGTH = 0.22;   // Cahaya lembut langit & lampu (Radiosity)
-const float SHARPEN_AMOUNT = 0.25;   // Ketajaman tekstur jalan & bodi mobil
-const float VIBRANCE       = 0.28;   // Saturasi cerdas ala Colorcycle AML
-const float CONTRAST       = 1.08;   // Kontras bayangan agar menyatu dengan SSAO
-const float EXPOSURE       = 1.12;   // Kecerahan pencahayaan matahari
-
-vec3 acesToneMap(vec3 x) {
-    float a = 2.51;
-    float b = 0.03;
-    float c = 2.43;
-    float d = 0.59;
-    float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
-vec3 sampleBloom(vec2 uv, vec2 texel) {
+vec3 sampleBloom(vec2 uv, vec2 texel, float strength) {
+    if (strength <= 0.001) return vec3(0.0);
     vec3 sum = vec3(0.0);
-    float spread = 2.5;
+    float spread = 3.0;
     vec2 offsets[8];
     offsets[0] = vec2(-1.0, -1.0) * texel * spread;
     offsets[1] = vec2( 0.0, -1.0) * texel * spread;
@@ -60,19 +82,20 @@ vec3 sampleBloom(vec2 uv, vec2 texel) {
     for (int i = 0; i < 8; i++) {
         vec3 c = texture2D(uScreenTex, clamp(uv + offsets[i], 0.001, 0.999)).rgb;
         float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        float weight = smoothstep(0.62, 0.98, luma);
+        float weight = smoothstep(0.55, 0.95, luma);
         sum += c * weight;
     }
-    return (sum / 8.0) * BLOOM_STRENGTH;
+    return (sum / 8.0) * strength;
 }
 
-vec3 applySharpen(vec3 center, vec2 uv, vec2 texel) {
+vec3 applySharpen(vec3 center, vec2 uv, vec2 texel, float amount) {
+    if (amount <= 0.001) return center;
     vec3 n = texture2D(uScreenTex, uv + vec2(0.0, -texel.y)).rgb;
     vec3 s = texture2D(uScreenTex, uv + vec2(0.0,  texel.y)).rgb;
     vec3 e = texture2D(uScreenTex, uv + vec2( texel.x, 0.0)).rgb;
     vec3 w = texture2D(uScreenTex, uv + vec2(-texel.x, 0.0)).rgb;
     vec3 blur = (n + s + e + w) * 0.25;
-    return center + (center - blur) * SHARPEN_AMOUNT;
+    return center + (center - blur) * amount;
 }
 
 vec3 applyVibrance(vec3 color, float vib) {
@@ -87,21 +110,21 @@ void main() {
     vec3 baseColor = texture2D(uScreenTex, vUV).rgb;
 
     // 1. Sharpening detail tekstur
-    vec3 color = applySharpen(baseColor, vUV, uTexelSize);
+    vec3 color = applySharpen(baseColor, vUV, uTexelSize, uSharpen);
 
-    // 2. Radiosity / Bloom halus
-    color += sampleBloom(vUV, uTexelSize);
+    // 2. Radiosity / Sky Bloom ala AML
+    color += sampleBloom(vUV, uTexelSize, uBloom);
 
-    // 3. Exposure & ACES Filmic Tone Mapping
-    color *= EXPOSURE;
-    color = acesToneMap(color);
+    // 3. Vibrance ala Colorcycle
+    color = applyVibrance(color, uVibrance);
 
-    // 4. Vibrance & Contrast (menjaga detail bayangan SSAO tetap dalam)
-    color = applyVibrance(color, VIBRANCE);
-    color = (color - 0.5) * CONTRAST + 0.5;
+    // 4. Contrast
+    color = (color - 0.5) * uContrast + 0.5;
 
-    // 5. Sedikit warm tint matahari (SkyGfx style)
-    color *= vec3(1.02, 1.00, 0.97);
+    // 5. SkyGfx Sun Warmth
+    color.r *= (1.0 + uWarmth * 0.10);
+    color.g *= (1.0 + uWarmth * 0.03);
+    color.b *= (1.0 - uWarmth * 0.04);
 
     gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
 }
@@ -121,6 +144,10 @@ static GLuint compileShader(GLenum type, const char *src) {
 }
 
 static void initPipelineIfNeeded(GLint width, GLint height) {
+    if (!pfnBindVertexArrayOES) {
+        pfnBindVertexArrayOES = (PFN_glBindVertexArrayOES)dlsym(RTLD_DEFAULT, "glBindVertexArrayOES");
+    }
+
     if (gProgram == 0) {
         GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader);
         GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
@@ -137,7 +164,6 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
     }
 
     if (gVBO == 0) {
-        // X, Y, U, V
         const GLfloat quadVertices[] = {
             -1.0f, -1.0f, 0.0f, 0.0f,
              1.0f, -1.0f, 1.0f, 0.0f,
@@ -170,67 +196,85 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
 @implementation EAGLContext (AMLGraphicsHook)
 
 - (BOOL)aml_presentRenderbuffer:(NSUInteger)target {
-    GLint viewport[4] = {0};
-    glGetIntegerv(GL_VIEWPORT, viewport);
-    GLint width = viewport[2];
-    GLint height = viewport[3];
+    if (gAMLEnabled) {
+        [EAGLContext setCurrentContext:self];
 
-    if (width > 0 && height > 0) {
-        // 1. Simpan seluruh state OpenGL ES agar tidak merusak SSAO / HUD RenderWare
-        GLint prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevVBO = 0;
-        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVBO);
+        GLint width = 0, height = 0;
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &width);
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &height);
 
-        GLboolean wasDepthTest = glIsEnabled(GL_DEPTH_TEST);
-        GLboolean wasBlend     = glIsEnabled(GL_BLEND);
-        GLboolean wasCullFace  = glIsEnabled(GL_CULL_FACE);
-        GLboolean wasScissor   = glIsEnabled(GL_SCISSOR_TEST);
+        GLint prevViewport[4] = {0};
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
 
-        initPipelineIfNeeded(width, height);
-
-        if (gProgram != 0 && gScreenTex != 0 && gVBO != 0) {
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, gScreenTex);
-
-            // Salin framebuffer saat ini (yang sudah berisi efek SSAO Anda)
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
-
-            glDisable(GL_DEPTH_TEST);
-            glDisable(GL_BLEND);
-            glDisable(GL_CULL_FACE);
-            glDisable(GL_SCISSOR_TEST);
-
-            glUseProgram(gProgram);
-            glUniform1i(glGetUniformLocation(gProgram, "uScreenTex"), 0);
-            glUniform2f(glGetUniformLocation(gProgram, "uTexelSize"), 1.0f / (float)width, 1.0f / (float)height);
-
-            glBindBuffer(GL_ARRAY_BUFFER, gVBO);
-            glEnableVertexAttribArray(0);
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)0);
-            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)(2 * sizeof(GLfloat)));
-
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-            // Bersihkan attribute agar RenderWare tidak crash pada frame berikutnya
-            glDisableVertexAttribArray(1);
+        if (width <= 0 || height <= 0) {
+            width = prevViewport[2];
+            height = prevViewport[3];
         }
 
-        // 2. Kembalikan seluruh state OpenGL ES ke kondisi semula
-        if (wasDepthTest) glEnable(GL_DEPTH_TEST);
-        if (wasBlend)     glEnable(GL_BLEND);
-        if (wasCullFace)  glEnable(GL_CULL_FACE);
-        if (wasScissor)   glEnable(GL_SCISSOR_TEST);
+        if (width > 0 && height > 0) {
+            GLint prevProgram = 0, prevTex = 0, prevActiveTex = 0, prevVBO = 0, prevVAO = 0;
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVBO);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prevVAO);
 
-        glBindBuffer(GL_ARRAY_BUFFER, prevVBO);
-        glBindTexture(GL_TEXTURE_2D, prevTex);
-        glActiveTexture(prevActiveTex);
-        glUseProgram(prevProgram);
+            GLboolean wasDepthTest = glIsEnabled(GL_DEPTH_TEST);
+            GLboolean wasBlend     = glIsEnabled(GL_BLEND);
+            GLboolean wasCullFace  = glIsEnabled(GL_CULL_FACE);
+            GLboolean wasScissor   = glIsEnabled(GL_SCISSOR_TEST);
+
+            initPipelineIfNeeded(width, height);
+
+            if (gProgram != 0 && gScreenTex != 0 && gVBO != 0) {
+                if (pfnBindVertexArrayOES) pfnBindVertexArrayOES(0);
+
+                glViewport(0, 0, width, height);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, gScreenTex);
+
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_BLEND);
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_SCISSOR_TEST);
+
+                glUseProgram(gProgram);
+                glUniform1i(glGetUniformLocation(gProgram, "uScreenTex"), 0);
+                glUniform2f(glGetUniformLocation(gProgram, "uTexelSize"), 1.0f / (float)width, 1.0f / (float)height);
+                glUniform1f(glGetUniformLocation(gProgram, "uVibrance"), gAMLVibrance);
+                glUniform1f(glGetUniformLocation(gProgram, "uBloom"), gAMLBloom);
+                glUniform1f(glGetUniformLocation(gProgram, "uContrast"), gAMLContrast);
+                glUniform1f(glGetUniformLocation(gProgram, "uSharpen"), gAMLSharpen);
+                glUniform1f(glGetUniformLocation(gProgram, "uWarmth"), gAMLWarmth);
+
+                glBindBuffer(GL_ARRAY_BUFFER, gVBO);
+                glEnableVertexAttribArray(0);
+                glEnableVertexAttribArray(1);
+                glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)0);
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)(2 * sizeof(GLfloat)));
+
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+                glDisableVertexAttribArray(1);
+            }
+
+            if (pfnBindVertexArrayOES) pfnBindVertexArrayOES(prevVAO);
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+
+            if (wasDepthTest) glEnable(GL_DEPTH_TEST);
+            if (wasBlend)     glEnable(GL_BLEND);
+            if (wasCullFace)  glEnable(GL_CULL_FACE);
+            if (wasScissor)   glEnable(GL_SCISSOR_TEST);
+
+            glBindBuffer(GL_ARRAY_BUFFER, prevVBO);
+            glBindTexture(GL_TEXTURE_2D, prevTex);
+            glActiveTexture(prevActiveTex);
+            glUseProgram(prevProgram);
+        }
     }
 
-    // Panggil implementasi asli (atau hook SSAO berikutnya dalam rantai swizzle)
     return [self aml_presentRenderbuffer:target];
 }
 
@@ -238,15 +282,13 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
 
 __attribute__((constructor))
 static void initializeAMLGraphics() {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        Class cls = objc_getClass("EAGLContext");
-        if (!cls) return;
+    Class cls = objc_getClass("EAGLContext");
+    if (!cls) return;
 
-        Method origMethod = class_getInstanceMethod(cls, @selector(presentRenderbuffer:));
-        Method hookMethod = class_getInstanceMethod(cls, @selector(aml_presentRenderbuffer:));
+    Method origMethod = class_getInstanceMethod(cls, @selector(presentRenderbuffer:));
+    Method hookMethod = class_getInstanceMethod(cls, @selector(aml_presentRenderbuffer:));
 
-        if (origMethod && hookMethod) {
-            method_exchangeImplementations(origMethod, hookMethod);
-        }
-    });
+    if (origMethod && hookMethod) {
+        method_exchangeImplementations(origMethod, hookMethod);
+    }
 }
