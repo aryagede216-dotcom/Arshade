@@ -22,6 +22,7 @@ static float g_tonemap          = 0.20f;
 static float g_lightGlow        = 0.85f;
 static float g_roadLight        = 0.75f;
 
+// Auto-reset setiap frame agar tidak pernah meninggalkan kotak bekas jendela ImGui
 static bool  g_ovActive         = false;
 static float g_ovX              = 0.0f;
 static float g_ovY              = 0.0f;
@@ -34,7 +35,7 @@ static int  g_lastH = 0;
 static char g_statusStr[64]    = "Ready";
 static char g_debugBuffer[256] = "";
 
-// 20 float = 80 byte (16-byte aligned untuk Metal constant buffer)
+// 20 float = 80 byte (16-byte aligned)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -68,7 +69,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (Deep MXAO + World Vehicle/Street/Building Lights + HUD Guard)
+// Metal Shader (Seamless Fullscreen — Tanpa Batas Kotak HUD/Langit)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -123,33 +124,22 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
-// Mengecek apakah piksel berada di dalam kotak jendela ImGui
+// Mengecek jendela ImGui HANYA saat menu /ssao sedang terbuka aktif di frame ini
 inline bool isInImGuiRect(float2 uv, constant Uniforms& u) {
     if (u.ovActive < 0.5) return false;
     return (uv.x >= u.ovX && uv.x <= (u.ovX + u.ovW) &&
             uv.y >= u.ovY && uv.y <= (u.ovY + u.ovH));
 }
 
-// Zona HUD SAMP (chat, tombol, teks FPS/MEM kiri, ikon mata, uang/fist, radar, teks versi)
-inline bool isInHUDZone(float2 uv) {
-    bool topLeftHUD    = (uv.x < 0.37 && uv.y < 0.46);
-    bool midLeftFPS    = (uv.x < 0.24 && uv.y >= 0.46 && uv.y < 0.63);
-    bool topCenterEye  = (uv.x > 0.62 && uv.x < 0.72 && uv.y < 0.12);
-    bool topRightHUD   = (uv.x > 0.72 && uv.y < 0.46);
-    bool bottomLeftRad = (uv.x < 0.26 && uv.y > 0.61);
-    bool bottomVerBar  = (uv.x > 0.30 && uv.x < 0.70 && uv.y > 0.89);
-    return (topLeftHUD || midLeftFPS || topCenterEye || topRightHUD || bottomLeftRad || bottomVerBar);
-}
-
-// Deteksi huruf/garis tipis HUD (termasuk teks FPS) agar tidak menggelap atau ikut bercahaya
+// Deteksi lokal stroke teks/ikon HUD tanpa memotong kotak layar
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
-    if (!isInHUDZone(uv)) return false;
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
     half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    half maxJump = max(max(abs(nL - cLuma), abs(nR - cLuma)), max(abs(nD - cLuma), abs(nU - cLuma)));
-    return (maxJump > 0.36h);
+    bool horzStroke = (abs(nL - cLuma) > 0.55h && abs(nR - cLuma) > 0.55h);
+    bool vertStroke = (abs(nD - cLuma) > 0.55h && abs(nU - cLuma) > 0.55h);
+    return (horzStroke || vertStroke);
 }
 
 constant float2 kSpiralDirs[12] = {
@@ -174,8 +164,8 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
 
-    // Hindari langit terang di bagian atas layar
-    if (uv.y < 0.46 && centerLuma > 0.76h) {
+    // Lewati langit terang di bagian atas
+    if (uv.y < 0.45 && centerLuma > 0.78h) {
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
 
@@ -184,7 +174,6 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     float rMicro   = max(3.5, radFactor * 7.5 * scale);
     float rAmbient = max(14.0, radFactor * 32.0 * scale);
 
-    // Sensitivitas tinggi pada sudut kontak (kolong mobil, ban, trotoar, dasar tembok)
     half normFactor = 1.0h / max(centerLuma + 0.16h, 0.22h);
     float jitter = ignNoise(in.position.xy);
     float cs = cos(jitter * 6.2831853);
@@ -204,7 +193,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
         half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
 
-        half isSky = (sUV.y < 0.48) ? smoothstep(0.72h, 0.86h, sLuma) : smoothstep(0.86h, 0.96h, sLuma);
+        half isSky = (sUV.y < 0.48) ? smoothstep(0.74h, 0.88h, sLuma) : smoothstep(0.88h, 0.97h, sLuma);
         skySamples += isSky;
 
         half diff = (sLuma - centerLuma) * normFactor;
@@ -238,7 +227,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float scale = max(u.resY, 1.0) / 1080.0;
 
     half4 base = colorTex.sample(s, uv);
-    // Jangan ubah piksel di dalam jendela ImGui atau garis tipis HUD/FPS
     if (isInImGuiRect(uv, u)) return base;
 
     half baseLuma = getLuma(base.rgb);
@@ -291,55 +279,61 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 1.15) * edgeGuard;
     }
 
-    // 3. World Vehicle, Street & Building Lights (Mengabaikan UI/ImGui & Teks FPS)
+    // 3. Vehicle, Street & Building Lights (Point-Light Contrast — Langit Rata Tidak Akan Menyala)
     if (u.lightGlow > 0.01 || u.roadLight > 0.01) {
         constexpr float2 bDirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
             float2( 0.71, 0.71), float2(-0.71, 0.71), float2(0.71, -0.71), float2(-0.71, -0.71)
         };
 
-        // 3A. Emissive Bloom untuk lampu mobil (headlight/taillight), lampu jalan & jendela bangunan
+        // 3A. Emissive Bloom khusus titik lampu (lampu mobil, lampu jalan, jendela menyala)
         if (u.lightGlow > 0.01) {
             half3 bloomAccum = half3(0.0h);
-            float rNear = 4.0 * scale;
-            float rFar  = 11.0 * scale;
+            float rNear = 3.5 * scale;
+            float rFar  = 9.0 * scale;
 
             for (int i = 0; i < 8; i++) {
                 float rad = (i < 4) ? rNear : rFar;
                 float2 sUV = clamp(uv + bDirs[i] * texel * rad, float2(0.002), float2(0.998));
-
-                // Abaikan seluruh piksel di dalam jendela ImGui & zona teks HUD/FPS
-                if (isInImGuiRect(sUV, u) || isInHUDZone(sUV)) continue;
+                if (isInImGuiRect(sUV, u)) continue;
 
                 half3 sc = colorTex.sample(s, sUV).rgb;
                 half sl = getLuma(sc);
 
-                // Deteksi 3 jenis cahaya dunia GTA SA:
-                // 1) Lampu rem/belakang mobil merah/oranye (R tinggi dibanding G & B)
-                half redTailLight = smoothstep(0.48h, 0.82h, sc.r) *
-                                    smoothstep(0.18h, 0.42h, sc.r - max(sc.g, sc.b));
+                // Ukur kecerahan lingkungan sekitar pada radius 24px:
+                // Pada langit cerah (siang), outerL ikut tinggi sehingga localSpot ~ 0 (tidak bocor ke langit!)
+                // Pada lampu mobil/lampu jalan/jendela, sumber cahaya jauh lebih terang dari sekitarnya.
+                float2 outerUV = clamp(sUV + bDirs[i] * texel * (24.0 * scale), float2(0.002), float2(0.998));
+                half outerL = getLuma(colorTex.sample(s, outerUV).rgb);
+                half localSpot = max(0.0h, sl - outerL);
 
-                // 2) Lampu jalan & jendela bangunan kuning/amber hangat
-                half warmWindowLamp = smoothstep(0.54h, 0.86h, sc.r) *
-                                      smoothstep(0.32h, 0.68h, sc.g) *
-                                      smoothstep(0.16h, 0.38h, sc.r - sc.b);
+                // 1) Lampu rem/belakang mobil merah/oranye (butuh R jauh di atas G & B + kontras lokal)
+                half redTailLight = smoothstep(0.50h, 0.85h, sc.r) *
+                                    smoothstep(0.24h, 0.48h, sc.r - max(sc.g, sc.b)) *
+                                    smoothstep(0.06h, 0.22h, sc.r - outerL);
 
-                // 3) Lampu depan mobil (headlight) & bohlam lampu jalan terang
-                float2 upUV = clamp(sUV + float2(0.0, -14.0 * scale) * texel, float2(0.002), float2(0.998));
-                half upL = getLuma(colorTex.sample(s, upUV).rgb);
-                half headLight = smoothstep(0.68h, 0.94h, sl) *
-                                 smoothstep(0.08h, 0.28h, sl - upL);
+                // 2) Lampu jalan & jendela bangunan kuning hangat
+                half warmLamp = smoothstep(0.58h, 0.88h, sc.r) *
+                                smoothstep(0.36h, 0.72h, sc.g) *
+                                smoothstep(0.20h, 0.42h, sc.r - sc.b) *
+                                smoothstep(0.10h, 0.28h, localSpot);
 
-                half lightWeight = max(headLight, max(redTailLight * 1.15h, warmWindowLamp * 0.95h));
-                bloomAccum += sc * (lightWeight * ((i < 4) ? 1.25h : 0.85h));
+                // 3) Lampu depan mobil (headlight) & bohlam putih (wajib jauh lebih terang dari area 24px di sekitarnya)
+                half headLight = smoothstep(0.76h, 0.96h, sl) *
+                                 smoothstep(0.24h, 0.46h, localSpot);
+
+                half hudGuard = isThinHUDStroke(colorTex, s, sUV, texel, sl) ? 0.0h : 1.0h;
+                half lightWeight = max(headLight, max(redTailLight * 1.25h, warmLamp)) * hudGuard;
+
+                bloomAccum += sc * (lightWeight * ((i < 4) ? 1.20h : 0.80h));
             }
             col += (bloomAccum / 8.0h) * half(u.lightGlow * 0.95);
         }
 
         // 3B. Pantulan cahaya lampu di aspal jalanan & kilau bodi kendaraan
-        if (u.roadLight > 0.01 && uv.y > 0.36) {
+        if (u.roadLight > 0.01 && uv.y > 0.38) {
             half rk = half(u.roadLight);
-            half roadMask = smoothstep(0.36h, 0.55h, half(uv.y)) *
+            half roadMask = smoothstep(0.38h, 0.56h, half(uv.y)) *
                             smoothstep(0.03h, 0.16h, baseLuma) *
                             (1.0h - smoothstep(0.45h, 0.72h, baseLuma));
 
@@ -348,23 +342,28 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 float dy = (4.0 + float(k) * 4.5) * scale;
                 float dx = ((k == 1) ? -3.0 : ((k == 2) ? 3.0 : 0.0)) * scale;
                 float2 lUV = clamp(uv + float2(dx, -dy) * texel, float2(0.002), float2(0.998));
-                if (isInImGuiRect(lUV, u) || isInHUDZone(lUV)) continue;
+                if (isInImGuiRect(lUV, u)) continue;
 
                 half3 lc = colorTex.sample(s, lUV).rgb;
                 half ll = getLuma(lc);
 
-                half redLamp  = smoothstep(0.46h, 0.80h, lc.r) * smoothstep(0.16h, 0.40h, lc.r - max(lc.g, lc.b));
-                half warmLamp = smoothstep(0.52h, 0.84h, lc.r) * smoothstep(0.30h, 0.65h, lc.g) * smoothstep(0.14h, 0.36h, lc.r - lc.b);
-                half whiteLamp = smoothstep(0.66h, 0.92h, ll);
+                float2 upUV = clamp(lUV + float2(0.0, -24.0 * scale) * texel, float2(0.002), float2(0.998));
+                half upL = getLuma(colorTex.sample(s, upUV).rgb);
+                half localSpot = max(0.0h, ll - upL);
 
-                half emitterMask = max(whiteLamp, max(redLamp * 1.2h, warmLamp));
+                half redLamp   = smoothstep(0.48h, 0.82h, lc.r) * smoothstep(0.22h, 0.46h, lc.r - max(lc.g, lc.b));
+                half warmLamp  = smoothstep(0.56h, 0.86h, lc.r) * smoothstep(0.34h, 0.70h, lc.g) * smoothstep(0.18h, 0.40h, lc.r - lc.b) * smoothstep(0.08h, 0.25h, localSpot);
+                half whiteLamp = smoothstep(0.74h, 0.95h, ll) * smoothstep(0.22h, 0.44h, localSpot);
+
+                half hudGuard = isThinHUDStroke(colorTex, s, lUV, texel, ll) ? 0.0h : 1.0h;
+                half emitterMask = max(whiteLamp, max(redLamp * 1.2h, warmLamp)) * hudGuard;
                 poolLight += lc * emitterMask;
             }
             col += (poolLight * 0.25h) * (rk * 0.75h * roadMask);
 
-            // Kilau refleksi bodi kendaraan
-            half vehHighlight = smoothstep(0.56h, 0.90h, baseLuma) * smoothstep(0.30h, 0.52h, half(uv.y));
-            col += col * (vehHighlight * rk * 0.24h);
+            // Kilau refleksi metalik pada bodi kendaraan
+            half vehHighlight = smoothstep(0.62h, 0.92h, baseLuma) * smoothstep(0.32h, 0.54h, half(uv.y));
+            col += col * (vehHighlight * rk * 0.20h);
         }
     }
 
@@ -508,6 +507,14 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
 }
 
 static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
+    // Ambil status overlay untuk frame ini lalu segera reset agar tidak pernah tertinggal saat menu ditutup
+    bool  ovAct = g_ovActive;
+    float ovX   = g_ovX;
+    float ovY   = g_ovY;
+    float ovW   = g_ovW;
+    float ovH   = g_ovH;
+    g_ovActive  = false;
+
     if (!g_shaderEnabled || !cmdBuf || !drawable) return;
     if (![(id)drawable respondsToSelector:@selector(texture)]) return;
 
@@ -537,8 +544,8 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             g_aoIntensity, g_aoRadius, g_colorMod1, g_colorMod2,
             g_gradingIntensity, (float)w, (float)h, g_saturation,
             g_vignette, g_sharpness, g_tonemap, g_lightGlow,
-            g_roadLight, g_ovActive ? 1.0f : 0.0f, g_ovX, g_ovY,
-            g_ovW, g_ovH, 0.0f, 0.0f
+            g_roadLight, ovAct ? 1.0f : 0.0f, ovX, ovY,
+            ovW, ovH, 0.0f, 0.0f
         };
 
         if (runAOPass) {
