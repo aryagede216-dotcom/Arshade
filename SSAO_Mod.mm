@@ -70,7 +70,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (MXAO + Uniform World CinematicDOF + Timecyc ColorMod)
+// Metal Shader (MXAO + Anti-Ghosting World CinematicDOF + Timecyc ColorMod)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -133,16 +133,27 @@ inline bool isInsideImGui(float2 uv, constant Uniforms& u) {
             uv.y >= (u.overlayY - pad) && uv.y <= (u.overlayY + u.overlayH + pad));
 }
 
-// Deteksi garis tipis 1-piksel (teks chat, ikon HUD, angka uang)
+// Area zona HUD layar SAMP (chat, tombol, ikon mata, uang/fist/playerlist, radar, teks versi)
+inline bool isInHUDRegion(float2 uv) {
+    bool topLeftHUD    = (uv.x < 0.36 && uv.y < 0.46);
+    bool topCenterEye  = (uv.x > 0.63 && uv.x < 0.71 && uv.y < 0.11);
+    bool topRightHUD   = (uv.x > 0.73 && uv.y < 0.44);
+    bool bottomLeftRad = (uv.x < 0.25 && uv.y > 0.62);
+    bool bottomVerBar  = (uv.x > 0.32 && uv.x < 0.68 && uv.y > 0.90);
+    return (topLeftHUD || topCenterEye || topRightHUD || bottomLeftRad || bottomVerBar);
+}
+
+// Deteksi garis tipis 1-piksel khusus di zona HUD agar ranting/daun pohon tidak ikut tertahan tajam
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
+    if (!isInHUDRegion(uv)) return false;
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
     half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    bool horzLine = (abs(nL - cLuma) > 0.54h && abs(nR - cLuma) > 0.54h);
-    bool vertLine = (abs(nD - cLuma) > 0.54h && abs(nU - cLuma) > 0.54h);
+    bool horzLine = (abs(nL - cLuma) > 0.52h && abs(nR - cLuma) > 0.52h);
+    bool vertLine = (abs(nD - cLuma) > 0.52h && abs(nU - cLuma) > 0.52h);
     half maxJump = max(max(abs(nL - cLuma), abs(nR - cLuma)), max(abs(nD - cLuma), abs(nU - cLuma)));
-    return (horzLine || vertLine || maxJump > 0.74h);
+    return (horzLine || vertLine || maxJump > 0.72h);
 }
 
 // Masker bebas blur untuk Karakter & Kendaraan di tengah layar (0.0 = tajam, 1.0 = dunia luar)
@@ -151,13 +162,13 @@ inline half computeSubjectClearMask(float2 uv, float dofFocus) {
     float focusNorm = saturate((fScale - 0.2) / 1.3);
 
     // Superellipse mencakup karakter berdiri maupun bodi kendaraan (mobil/truk/motor)
-    float rx = mix(0.105, 0.225, focusNorm);
-    float ry = mix(0.155, 0.265, focusNorm);
+    float rx = mix(0.105, 0.220, focusNorm);
+    float ry = mix(0.155, 0.260, focusNorm);
     float dx = abs(uv.x - 0.50) / rx;
     float dy = abs(uv.y - 0.66) / ry;
     float superDist = pow(dx * dx * dx + dy * dy * dy, 1.0 / 3.0);
 
-    return half(smoothstep(0.78, 1.16, superDist));
+    return half(smoothstep(0.76, 1.15, superDist));
 }
 
 // Hitung Circle of Confusion (CoC) merata khusus tampilan dunia GTA SAMP
@@ -172,11 +183,11 @@ inline half computeWorldCoC(float2 uv, float aspect, constant Uniforms& u) {
     half subjectClear = computeSubjectClearMask(uv, u.dofFocus);
     if (subjectClear <= 0.005h) return 0.0h;
 
-    // Distribusi kedalaman merata:
-    // - Far World: seluruh pemandangan dunia di belakang karakter/kendaraan (pepohonan, bukit, bangunan, langit)
-    // - Near World: permukaan jalan/tanah di depan karakter/kendaraan (dekat kamera)
-    float farWorld  = 1.0 - smoothstep(0.36, 0.78, uv.y);
-    float nearWorld = smoothstep(0.83, 0.96, uv.y);
+    // Perspektif kedalaman merata: sisi kiri/kanan (bukit & pohon samping) menyatu mulus ke area blur
+    float sideFactor = smoothstep(0.16, 0.44, abs(uv.x - 0.50));
+    float farYEnd    = mix(0.74, 0.83, sideFactor);
+    float farWorld   = 1.0 - smoothstep(0.34, farYEnd, uv.y);
+    float nearWorld  = smoothstep(0.83, 0.96, uv.y);
 
     float worldDepth = max(farWorld * clamp(u.dofFar, 0.0, 1.5),
                            nearWorld * clamp(u.dofNear, 0.0, 1.5));
@@ -272,7 +283,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama (Uniform World CinematicDOF + MXAO + Timecyc ColorMod)
+// PASS 2: Komposit Utama (Anti-Ghosting World CinematicDOF + MXAO + Timecyc ColorMod)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -285,8 +296,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float aspect = max(u.resX, 1.0) / max(u.resY, 1.0);
 
     half4 base = colorTex.sample(s, uv);
-    bool inImGui = isInsideImGui(uv, u);
-    if (inImGui) return base;
+    if (isInsideImGui(uv, u)) return base;
 
     half baseLuma = getLuma(base.rgb);
     bool useAO = (u.aoIntensity > 0.01);
@@ -305,19 +315,22 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 1. Uniform World CinematicDOF (36-Tap Gaussian Bokeh Disk, Anti-Bleed Karakter/Kendaraan/ImGui)
+    // 1. Uniform World CinematicDOF (40-Tap Gaussian Bokeh Disk Tanpa Ghosting Batang Pohon)
     half centerCoC = 0.0h;
     if (u.dofIntensity > 0.01) {
         centerCoC = computeWorldCoC(uv, aspect, u);
         if (centerCoC > 0.01h) {
-            float maxBlurPx = u.dofIntensity * 14.0 * scale * float(centerCoC);
+            float maxBlurPx = u.dofIntensity * 13.5 * scale * float(centerCoC);
             float angle0 = noise * 6.2831853;
-            half3 bokehAccum = col;
-            half bokehWeight = 1.0h;
 
-            for (int i = 0; i < 36; i++) {
+            // Kecilkan bobot piksel tengah asli saat CoC meningkat agar tidak muncul bayangan ganda
+            half centerW = mix(1.0h, 0.08h, smoothstep(0.05h, 0.45h, centerCoC));
+            half3 bokehAccum = col * centerW;
+            half bokehWeight = centerW;
+
+            for (int i = 0; i < 40; i++) {
                 float fi = float(i);
-                float r = sqrt((fi + 0.5) / 36.0);
+                float r = sqrt((fi + 0.5) / 40.0);
                 float th = fi * 2.3999632 + angle0;
                 float2 offset = float2(cos(th), sin(th)) * texel * (maxBlurPx * r);
                 float2 sUV = clamp(uv + offset, float2(0.002), float2(0.998));
@@ -326,9 +339,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                     half3 sCol = colorTex.sample(s, sUV).rgb;
                     half sLuma = getLuma(sCol);
                     if (!isThinHUDStroke(colorTex, s, sUV, texel, sLuma)) {
-                        // Tolak sampel yang berasal dari karakter/kendaraan tajam agar tidak bocor menjadi halo
                         half tapSubjectClear = computeSubjectClearMask(sUV, u.dofFocus);
-                        half gaussW = half(exp(-r * r * 1.35));
+                        half gaussW = half(exp(-r * r * 1.25));
                         half w = smoothstep(0.25h, 0.75h, tapSubjectClear) * gaussW;
                         if (w > 0.005h) {
                             bokehAccum += sCol * w;
