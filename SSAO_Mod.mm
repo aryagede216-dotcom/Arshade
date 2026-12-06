@@ -7,15 +7,13 @@
 #include <stdio.h>
 
 static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 1.30f;
-static float g_aoRadius         = 1.10f;
-static float g_ssrIntensity     = 1.20f; // Ditingkatkan agar langsung terlihat
-static float g_rain             = 0.80f; // Dinaikkan agar efek basah/pantulan aktif
-static float g_wetSurface       = 0.50f;
-static float g_bloomIntensity   = 0.70f;
+static float g_mxaoIntensity    = 1.40f;
+static float g_mxaoRadius       = 1.10f;
+static float g_bloomIntensity   = 0.75f;
 static float g_sharpen          = 0.25f;
 static float g_contrast         = 1.10f;
 static float g_saturation       = 1.05f;
+static float g_technicolor      = 0.80f; // Technicolor 2 strength
 
 static bool  g_ovActive         = false;
 static float g_ovX              = 0.0f;
@@ -24,16 +22,13 @@ static float g_ovW              = 0.0f;
 static float g_ovH              = 0.0f;
 
 struct ShaderUniforms {
-    float aoIntensity;
-    float aoRadius;
-    float ssrIntensity;
-    float ssrThickness;
-    float rain;
-    float wetSurface;
+    float mxaoIntensity;
+    float mxaoRadius;
     float bloomIntensity;
     float sharpen;
     float contrast;
     float saturation;
+    float technicolor;
     float resX;
     float resY;
     float ovActive;
@@ -42,16 +37,15 @@ struct ShaderUniforms {
     float ovW;
     float ovH;
     float _pad0;
+    float _pad1;
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
 static id<MTLRenderPipelineState> g_aoPipeline   = nil;
-static id<MTLRenderPipelineState> g_ssrPipeline  = nil;
 static id<MTLRenderPipelineState> g_compPipeline = nil;
 static MTLPixelFormat             g_mtlFormat    = MTLPixelFormatInvalid;
 static id<MTLTexture>             g_mtlCopyTex   = nil;
 static id<MTLTexture>             g_mtlAOTex     = nil;
-static id<MTLTexture>             g_mtlSSRTex    = nil;
 static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
@@ -60,16 +54,13 @@ static const char kMetalShaderCStr[] = R"METAL(
 using namespace metal;
 
 struct Uniforms {
-    float aoIntensity;
-    float aoRadius;
-    float ssrIntensity;
-    float ssrThickness;
-    float rain;
-    float wetSurface;
+    float mxaoIntensity;
+    float mxaoRadius;
     float bloomIntensity;
     float sharpen;
     float contrast;
     float saturation;
+    float technicolor;
     float resX;
     float resY;
     float ovActive;
@@ -78,6 +69,7 @@ struct Uniforms {
     float ovW;
     float ovH;
     float _pad0;
+    float _pad1;
 };
 
 struct VertexOut {
@@ -116,58 +108,28 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     float2 uv = in.uv;
     half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
 
-    if (isInImGuiRect(uv, u) || u.aoIntensity <= 0.01f || uv.y < 0.05) {
+    if (isInImGuiRect(uv, u) || u.mxaoIntensity <= 0.01f || uv.y < 0.02) {
         return half4(1.0h, centerLuma, 0.0h, 1.0h);
     }
 
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
-    float rad = max(1.5, u.aoRadius * 10.0 * (u.resY / 1080.0));
+    float rad = max(1.5, u.mxaoRadius * 12.0 * (u.resY / 1080.0));
 
     half occ = 0.0h;
     for (int i = 0; i < 8; i++) {
         float2 sUV = clamp(uv + kDirs[i] * texel * rad, float2(0.002), float2(0.998));
         half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
         half diff = max(0.0h, sLuma - centerLuma);
-        occ += smoothstep(0.015h, 0.30h, diff);
+        occ += smoothstep(0.010h, 0.25h, diff);
     }
 
-    half ao = 1.0h - saturate((occ / 8.0h) * half(u.aoIntensity * 1.1));
+    half ao = 1.0h - saturate((occ / 8.0h) * half(u.mxaoIntensity * 1.2));
     return half4(ao, centerLuma, 0.0h, 1.0h);
-}
-
-// SSR Pass yang dioptimalkan untuk mobile agar pantulan langsung nampak
-fragment half4 fs_ssr_pass(VertexOut in [[stage_in]],
-                           texture2d<half> colorTex [[texture(0)]],
-                           constant Uniforms& u [[buffer(0)]]) {
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float2 uv = in.uv;
-    if (isInImGuiRect(uv, u) || u.ssrIntensity <= 0.01f) {
-        return half4(0.0h);
-    }
-
-    half3 baseColor = colorTex.sample(s, uv).rgb;
-    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
-
-    // Deteksi kontras/tepi layar untuk simulasi pantulan objek terang di jalanan
-    half3 sampleUp = colorTex.sample(s, uv + float2(0.0, texel.y * 2.0)).rgb;
-    half3 sampleDown = colorTex.sample(s, uv - float2(0.0, texel.y * 2.0)).rgb;
-    
-    half lumaUp = getLuma(sampleUp);
-    half lumaCenter = getLuma(baseColor);
-
-    half3 reflColor = mix(baseColor, sampleUp, 0.5h);
-    
-    // Terapkan pantulan lebih kuat di paruh bawah layar (area jalan / tanah)
-    float reflMask = (uv.y > 0.35) ? smoothstep(0.35, 0.70, (float)uv.y) : 0.0;
-    float strength = reflMask * u.ssrIntensity * clamp(u.rain + 0.2, 0.2, 1.0);
-
-    return half4(reflColor, clamp(strength, 0.0, 1.0));
 }
 
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
-                                 texture2d<half> ssrTex [[texture(2)]],
                                  constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
@@ -177,39 +139,42 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half4 base = colorTex.sample(s, uv);
     half3 col = base.rgb;
 
-    if (u.aoIntensity > 0.01f) {
+    // 1. MXAAO Pass
+    if (u.mxaoIntensity > 0.01f) {
         half aoVal = aoTex.sample(s, uv).r;
-        col *= mix(1.0h, aoVal, 0.80h);
+        col *= mix(1.0h, aoVal, 0.85h);
     }
 
-    if (u.ssrIntensity > 0.01f) {
-        half4 ssrVal = ssrTex.sample(s, uv);
-        col = mix(col, ssrVal.rgb, ssrVal.a * 0.75h);
-    }
-
+    // 2. Pertajam Object (Sharpening ala PC)
     if (u.sharpen > 0.01f) {
-        half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
-        half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
-        half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb;
-        half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
+        half3 nL = colorTex.sample(s, uv + float2(-texel.x * 1.5, 0.0)).rgb;
+        half3 nR = colorTex.sample(s, uv + float2( texel.x * 1.5, 0.0)).rgb;
+        half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y * 1.5)).rgb;
+        half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y * 1.5)).rgb;
         half3 blur = 0.25h * (nL + nR + nD + nU);
-        col += (col - blur) * half(u.sharpen * 1.2);
+        col += (col - blur) * half(u.sharpen * 1.5);
     }
 
+    // 3. Bloom Pass
     if (u.bloomIntensity > 0.01f) {
         half3 bloom = half3(0.0h);
         for (int i = 0; i < 4; i++) {
-            float2 bUV = clamp(uv + kDirs[i] * texel * 3.5, float2(0.002), float2(0.998));
+            float2 bUV = clamp(uv + kDirs[i] * texel * 4.0, float2(0.002), float2(0.998));
             bloom += colorTex.sample(s, bUV).rgb;
         }
-        col += (bloom / 4.0h) * half(u.bloomIntensity * 0.30);
+        col += (bloom / 4.0h) * half(u.bloomIntensity * 0.35);
     }
 
-    if (u.wetSurface > 0.01f && uv.y > 0.40) {
-        half wetMask = smoothstep(0.40h, 0.60h, half(uv.y));
-        col *= mix(1.0h, 0.75h, half(u.wetSurface + u.rain * 0.2) * wetMask);
+    // 4. Technicolor 2 (Simulasi film lawas khas PC shaders)
+    if (u.technicolor > 0.01f) {
+        half3 t_rgb = col;
+        half3 t_green = half3(1.0h) - t_rgb;
+        half3 t_red = t_green * t_rgb;
+        t_rgb = t_rgb - (t_red * half3(0.5h));
+        col = mix(col, t_rgb, half(u.technicolor * 0.4f));
     }
 
+    // 5. Color Grading (Contrast & Saturation)
     float lum = dot(col, half3(0.2126h, 0.7152h, 0.0722h));
     col = mix(half3(lum), col, half(u.saturation));
     col = (col - 0.5h) * half(u.contrast) + 0.5h;
@@ -221,16 +186,15 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
     if (!device || format == MTLPixelFormatInvalid || w < 4 || h < 4) return false;
 
-    if (!g_aoPipeline || !g_ssrPipeline || !g_compPipeline || g_mtlFormat != format) {
+    if (!g_aoPipeline || !g_compPipeline || g_mtlFormat != format) {
         NSError *err = nil;
         NSString *src = [NSString stringWithUTF8String:kMetalShaderCStr];
         id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
         if (!lib) return false;
-        id<MTLFunction> vs      = [lib newFunctionWithName:@"vs_main"];
-        id<MTLFunction> fsAO    = [lib newFunctionWithName:@"fs_ao_pass"];
-        id<MTLFunction> fsSSR   = [lib newFunctionWithName:@"fs_ssr_pass"];
-        id<MTLFunction> fsComp  = [lib newFunctionWithName:@"fs_composite_pass"];
-        if (!vs || !fsAO || !fsSSR || !fsComp) return false;
+        id<MTLFunction> vs     = [lib newFunctionWithName:@"vs_main"];
+        id<MTLFunction> fsAO   = [lib newFunctionWithName:@"fs_ao_pass"];
+        id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_composite_pass"];
+        if (!vs || !fsAO || !fsComp) return false;
 
         Class descCls = objc_getClass("MTLRenderPipelineDescriptor");
         if (!descCls) return false;
@@ -241,23 +205,17 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         aoDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
         g_aoPipeline = [device newRenderPipelineStateWithDescriptor:aoDesc error:&err];
 
-        MTLRenderPipelineDescriptor *ssrDesc = [[descCls alloc] init];
-        ssrDesc.vertexFunction = vs;
-        ssrDesc.fragmentFunction = fsSSR;
-        ssrDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        g_ssrPipeline = [device newRenderPipelineStateWithDescriptor:ssrDesc error:&err];
-
         MTLRenderPipelineDescriptor *compDesc = [[descCls alloc] init];
         compDesc.vertexFunction = vs;
         compDesc.fragmentFunction = fsComp;
         compDesc.colorAttachments[0].pixelFormat = format;
         g_compPipeline = [device newRenderPipelineStateWithDescriptor:compDesc error:&err];
 
-        if (!g_aoPipeline || !g_ssrPipeline || !g_compPipeline) return false;
+        if (!g_aoPipeline || !g_compPipeline) return false;
         g_mtlFormat = format;
     }
 
-    if (!g_mtlCopyTex || !g_mtlAOTex || !g_mtlSSRTex || g_mtlW != w || g_mtlH != h) {
+    if (!g_mtlCopyTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h) {
         Class tdCls = objc_getClass("MTLTextureDescriptor");
         if (!tdCls) return false;
 
@@ -270,11 +228,6 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         aoTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         aoTd.storageMode = MTLStorageModePrivate;
         g_mtlAOTex = [device newTextureWithDescriptor:aoTd];
-
-        MTLTextureDescriptor *ssrTd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w/2 height:h/2 mipmapped:NO];
-        ssrTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-        ssrTd.storageMode = MTLStorageModePrivate;
-        g_mtlSSRTex = [device newTextureWithDescriptor:ssrTd];
 
         g_mtlW = w;
         g_mtlH = h;
@@ -310,12 +263,12 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [blit endEncoding];
 
         ShaderUniforms u = {
-            g_aoIntensity, g_aoRadius, g_ssrIntensity, 0.35f, g_rain,
-            g_wetSurface, g_bloomIntensity, g_sharpen, g_contrast, g_saturation,
-            (float)w, (float)h, ovAct ? 1.0f : 0.0f, ovX, ovY, ovW, ovH, 0.0f
+            g_mxaoIntensity, g_mxaoRadius, g_bloomIntensity, g_sharpen,
+            g_contrast, g_saturation, g_technicolor, (float)w, (float)h, ovAct ? 1.0f : 0.0f,
+            ovX, ovY, ovW, ovH, 0.0f, 0.0f
         };
 
-        if (g_aoIntensity > 0.01f) {
+        if (g_mxaoIntensity > 0.01f) {
             MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
             aoRPD.colorAttachments[0].texture = g_mtlAOTex;
             aoRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -328,19 +281,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             [aoEnc endEncoding];
         }
 
-        if (g_ssrIntensity > 0.01f) {
-            MTLRenderPassDescriptor *ssrRPD = [rpdCls renderPassDescriptor];
-            ssrRPD.colorAttachments[0].texture = g_mtlSSRTex;
-            ssrRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            ssrRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> ssrEnc = [cmdBuf renderCommandEncoderWithDescriptor:ssrRPD];
-            [ssrEnc setRenderPipelineState:g_ssrPipeline];
-            [ssrEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
-            [ssrEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-            [ssrEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [ssrEnc endEncoding];
-        }
-
         MTLRenderPassDescriptor *compRPD = [rpdCls renderPassDescriptor];
         compRPD.colorAttachments[0].texture = targetTex;
         compRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -349,7 +289,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [compEnc setRenderPipelineState:g_compPipeline];
         [compEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
         [compEnc setFragmentTexture:g_mtlAOTex atIndex:1];
-        [compEnc setFragmentTexture:g_mtlSSRTex atIndex:2];
         [compEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [compEnc endEncoding];
@@ -358,15 +297,13 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
 extern "C" {
     __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)   { g_shaderEnabled = enabled; }
-    __attribute__((visibility("default"))) void SetSSAOIntensity(float v)    { g_aoIntensity = v; }
-    __attribute__((visibility("default"))) void SetSSAORadius(float v)       { g_aoRadius = v; }
-    __attribute__((visibility("default"))) void SetSSRIntensity(float v)     { g_ssrIntensity = v; }
-    __attribute__((visibility("default"))) void SetRain(float v)             { g_rain = v; }
-    __attribute__((visibility("default"))) void SetWetSurface(float v)       { g_wetSurface = v; }
+    __attribute__((visibility("default"))) void SetMXAOIntensity(float v)    { g_mxaoIntensity = v; }
+    __attribute__((visibility("default"))) void SetMXAORadius(float v)       { g_mxaoRadius = v; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float v)   { g_bloomIntensity = v; }
     __attribute__((visibility("default"))) void SetSharpen(float v)          { g_sharpen = v; }
     __attribute__((visibility("default"))) void SetContrast(float v)         { g_contrast = v; }
     __attribute__((visibility("default"))) void SetSaturation(float v)       { g_saturation = v; }
+    __attribute__((visibility("default"))) void SetTechnicolor(float v)      { g_technicolor = v; }
     __attribute__((visibility("default"))) void SetOverlayRect(bool a, float x, float y, float w, float h) {
         g_ovActive = a; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
     }
