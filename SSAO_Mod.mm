@@ -24,13 +24,19 @@ static float g_vignette         = 0.20f;
 static float g_sharpness        = 0.25f;
 static float g_tonemap          = 0.28f;
 
+static bool  g_overlayActive    = false;
+static float g_overlayX         = 0.0f;
+static float g_overlayY         = 0.0f;
+static float g_overlayW         = 0.0f;
+static float g_overlayH         = 0.0f;
+
 static volatile int g_drawnFrames = 0;
 static int  g_lastW = 0;
 static int  g_lastH = 0;
 static char g_statusStr[64]    = "Ready";
 static char g_debugBuffer[256] = "";
 
-// 16 float = 64 byte (16-byte aligned untuk Metal constant buffer)
+// 20 float = 80 byte (16-byte aligned untuk Metal constant buffer)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -47,7 +53,11 @@ struct ShaderUniforms {
     float dofFocus;
     float dofFar;
     float dofNear;
-    float _pad0;
+    float overlayActive;
+    float overlayX;
+    float overlayY;
+    float overlayW;
+    float overlayH;
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
@@ -60,7 +70,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (MXAO + 3-Plane CinematicDOF + Timecyc ColorMod)
+// Metal Shader (MXAO + Uniform World CinematicDOF + Timecyc ColorMod)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -82,7 +92,11 @@ struct Uniforms {
     float dofFocus;
     float dofFar;
     float dofNear;
-    float _pad0;
+    float overlayActive;
+    float overlayX;
+    float overlayY;
+    float overlayW;
+    float overlayH;
 };
 
 struct VertexOut {
@@ -111,6 +125,14 @@ inline half3 acesFilm(half3 x) {
     return saturate((x * (2.51h * x + 0.03h)) / (x * (2.43h * x + 0.59h) + 0.14h));
 }
 
+// Cek apakah piksel berada di dalam jendela ImGui ReShade
+inline bool isInsideImGui(float2 uv, constant Uniforms& u) {
+    if (u.overlayActive < 0.5) return false;
+    float pad = 0.003;
+    return (uv.x >= (u.overlayX - pad) && uv.x <= (u.overlayX + u.overlayW + pad) &&
+            uv.y >= (u.overlayY - pad) && uv.y <= (u.overlayY + u.overlayH + pad));
+}
+
 // Deteksi garis tipis 1-piksel (teks chat, ikon HUD, angka uang)
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
@@ -123,43 +145,43 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     return (horzLine || vertLine || maxJump > 0.74h);
 }
 
-// 3-Plane Circle of Confusion (CoC):
-// 1. Far Plane: Seluruh objek GTA di belakang karakter (pohon, bukit, bangunan)
-// 2. Focus Plane: Karakter utama & area pijakan di radius fokus
-// 3. Near Plane: Permukaan & objek di depan karakter (dekat kamera)
-inline half compute3PlaneCoC(float2 uv, float aspect, float dofFocus, float dofFar, float dofNear) {
+// Masker bebas blur untuk Karakter & Kendaraan di tengah layar (0.0 = tajam, 1.0 = dunia luar)
+inline half computeSubjectClearMask(float2 uv, float dofFocus) {
+    float fScale = clamp(dofFocus, 0.2, 1.5);
+    float focusNorm = saturate((fScale - 0.2) / 1.3);
+
+    // Superellipse mencakup karakter berdiri maupun bodi kendaraan (mobil/truk/motor)
+    float rx = mix(0.105, 0.225, focusNorm);
+    float ry = mix(0.155, 0.265, focusNorm);
+    float dx = abs(uv.x - 0.50) / rx;
+    float dy = abs(uv.y - 0.66) / ry;
+    float superDist = pow(dx * dx * dx + dy * dy * dy, 1.0 / 3.0);
+
+    return half(smoothstep(0.78, 1.16, superDist));
+}
+
+// Hitung Circle of Confusion (CoC) merata khusus tampilan dunia GTA SAMP
+inline half computeWorldCoC(float2 uv, float aspect, constant Uniforms& u) {
+    if (isInsideImGui(uv, u)) return 0.0h;
+
     // Lindungi lingkaran minimap/radar di pojok kiri bawah
     float2 radarDelta = float2((uv.x - 0.115) * aspect, uv.y - 0.805);
     if (length(radarDelta) < 0.145) return 0.0h;
 
-    float fScale = clamp(dofFocus, 0.2, 1.5);
-    float focusNorm = saturate((fScale - 0.2) / 1.3);
+    // Kunci ketajaman penuh pada karakter & kendaraan
+    half subjectClear = computeSubjectClearMask(uv, u.dofFocus);
+    if (subjectClear <= 0.005h) return 0.0h;
 
-    // Masker siluet vertikal karakter di tengah layar agar karakter tetap tajam
-    float dx = abs(uv.x - 0.50);
-    float bodyHalfW = mix(0.038, 0.072, focusNorm);
-    float inBodyX = 1.0 - smoothstep(bodyHalfW, bodyHalfW + 0.026, dx);
-    float inBodyY = smoothstep(0.34, 0.40, uv.y) * (1.0 - smoothstep(0.89, 0.94, uv.y));
-    float charMask = inBodyX * inBodyY;
+    // Distribusi kedalaman merata:
+    // - Far World: seluruh pemandangan dunia di belakang karakter/kendaraan (pepohonan, bukit, bangunan, langit)
+    // - Near World: permukaan jalan/tanah di depan karakter/kendaraan (dekat kamera)
+    float farWorld  = 1.0 - smoothstep(0.36, 0.78, uv.y);
+    float nearWorld = smoothstep(0.83, 0.96, uv.y);
 
-    // Lebar radius area tajam di sekitar pijakan karakter
-    float bandHalf = mix(0.035, 0.19, focusNorm);
+    float worldDepth = max(farWorld * clamp(u.dofFar, 0.0, 1.5),
+                           nearWorld * clamp(u.dofNear, 0.0, 1.5));
 
-    // Belakang karakter (Far Field: dari belakang pijakan karakter hingga pepohonan & horizon)
-    float farStart = 0.81 - bandHalf * 0.55;
-    float farFull  = 0.58 - bandHalf;
-    float farFactor = 1.0 - smoothstep(farFull, farStart, uv.y);
-
-    // Depan karakter (Near Field: area tanah & objek di depan kaki karakter menuju kamera)
-    float nearStart = 0.83 + bandHalf * 0.25;
-    float nearFull  = min(0.97, nearStart + 0.11);
-    float nearFactor = smoothstep(nearStart, nearFull, uv.y);
-
-    float depthBlur = max(farFactor * clamp(dofFar, 0.0, 1.5),
-                          nearFactor * clamp(dofNear, 0.0, 1.5));
-
-    float coc = depthBlur * (1.0 - charMask);
-    return half(saturate(coc));
+    return saturate(half(worldDepth) * subjectClear);
 }
 
 // PASS 1: ReShade-Style MXAO (3-Ring Micro-Crevice, Contact & Ambient Occlusion)
@@ -172,7 +194,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
 
-    half isHUD = isThinHUDStroke(colorTex, s, uv, texel, centerLuma) ? 1.0h : 0.0h;
+    half isHUD = (isThinHUDStroke(colorTex, s, uv, texel, centerLuma) || isInsideImGui(uv, u)) ? 1.0h : 0.0h;
     if (isHUD > 0.5h || u.aoIntensity <= 0.01) {
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
@@ -250,7 +272,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama (3-Plane CinematicDOF + MXAO + Timecyc ColorMod)
+// PASS 2: Komposit Utama (Uniform World CinematicDOF + MXAO + Timecyc ColorMod)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -263,6 +285,9 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float aspect = max(u.resX, 1.0) / max(u.resY, 1.0);
 
     half4 base = colorTex.sample(s, uv);
+    bool inImGui = isInsideImGui(uv, u);
+    if (inImGui) return base;
+
     half baseLuma = getLuma(base.rgb);
     bool useAO = (u.aoIntensity > 0.01);
 
@@ -280,33 +305,35 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 1. 3-Plane CinematicDOF (Blur Belakang Karakter & Depan Karakter dengan Anti-Bleed)
+    // 1. Uniform World CinematicDOF (36-Tap Gaussian Bokeh Disk, Anti-Bleed Karakter/Kendaraan/ImGui)
     half centerCoC = 0.0h;
     if (u.dofIntensity > 0.01) {
-        centerCoC = compute3PlaneCoC(uv, aspect, u.dofFocus, u.dofFar, u.dofNear);
-        if (centerCoC > 0.015h) {
-            float maxBlurPx = u.dofIntensity * 14.5 * scale * float(centerCoC);
+        centerCoC = computeWorldCoC(uv, aspect, u);
+        if (centerCoC > 0.01h) {
+            float maxBlurPx = u.dofIntensity * 14.0 * scale * float(centerCoC);
             float angle0 = noise * 6.2831853;
             half3 bokehAccum = col;
             half bokehWeight = 1.0h;
 
-            for (int i = 0; i < 28; i++) {
+            for (int i = 0; i < 36; i++) {
                 float fi = float(i);
-                float r = sqrt((fi + 0.5) / 28.0);
+                float r = sqrt((fi + 0.5) / 36.0);
                 float th = fi * 2.3999632 + angle0;
                 float2 offset = float2(cos(th), sin(th)) * texel * (maxBlurPx * r);
                 float2 sUV = clamp(uv + offset, float2(0.002), float2(0.998));
 
-                half3 sCol = colorTex.sample(s, sUV).rgb;
-                half sLuma = getLuma(sCol);
-                if (!isThinHUDStroke(colorTex, s, sUV, texel, sLuma)) {
-                    // Ambil sampel sesuai kedalaman CoC-nya agar karakter tajam tidak meleber (no halo)
-                    // sementara seluruh pohon, bukit, dan objek belakang menyatu ter-blur halus
-                    half tapCoC = compute3PlaneCoC(sUV, aspect, u.dofFocus, u.dofFar, u.dofNear);
-                    half w = smoothstep(0.05h, 0.32h, tapCoC) * half(1.0 - 0.35 * r);
-                    if (w > 0.005h) {
-                        bokehAccum += sCol * w;
-                        bokehWeight += w;
+                if (!isInsideImGui(sUV, u)) {
+                    half3 sCol = colorTex.sample(s, sUV).rgb;
+                    half sLuma = getLuma(sCol);
+                    if (!isThinHUDStroke(colorTex, s, sUV, texel, sLuma)) {
+                        // Tolak sampel yang berasal dari karakter/kendaraan tajam agar tidak bocor menjadi halo
+                        half tapSubjectClear = computeSubjectClearMask(sUV, u.dofFocus);
+                        half gaussW = half(exp(-r * r * 1.35));
+                        half w = smoothstep(0.25h, 0.75h, tapSubjectClear) * gaussW;
+                        if (w > 0.005h) {
+                            bokehAccum += sCol * w;
+                            bokehWeight += w;
+                        }
                     }
                 }
             }
@@ -336,15 +363,15 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, shadowRich, saturate(finalAO * 1.05h)) * aoDarken;
     }
 
-    // 3. LumaSharpen (hanya pada objek fokus, tidak menajamkan area blur DOF)
-    if (u.sharpness > 0.01 && centerCoC < 0.20h) {
+    // 3. LumaSharpen (hanya pada karakter, kendaraan, dan area fokus)
+    if (u.sharpness > 0.01 && centerCoC < 0.18h) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
         half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb;
         half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
         half3 avgCross = 0.25h * (nL + nR + nD + nU);
         half localEdge = abs(baseLuma - getLuma(avgCross));
-        half edgeGuard = (1.0h - smoothstep(0.20h, 0.55h, localEdge)) * (1.0h - centerCoC * 5.0h);
+        half edgeGuard = (1.0h - smoothstep(0.20h, 0.55h, localEdge)) * (1.0h - centerCoC * 5.5h);
         half3 detail = clamp(base.rgb - avgCross, -0.14h, 0.14h);
         col += detail * half(u.sharpness * 1.20) * edgeGuard;
     }
@@ -534,7 +561,9 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             g_aoIntensity, g_aoRadius, g_colorMod1, g_colorMod2,
             g_gradingIntensity, (float)w, (float)h, g_saturation,
             g_vignette, g_sharpness, g_tonemap, g_dofIntensity,
-            g_dofFocus, g_dofFar, g_dofNear, 0.0f
+            g_dofFocus, g_dofFar, g_dofNear,
+            g_overlayActive ? 1.0f : 0.0f,
+            g_overlayX, g_overlayY, g_overlayW, g_overlayH
         };
 
         if (runAOPass) {
@@ -595,6 +624,13 @@ extern "C" {
     __attribute__((visibility("default"))) void SetVignette(float val)          { g_vignette = val; }
     __attribute__((visibility("default"))) void SetSharpness(float val)         { g_sharpness = val; }
     __attribute__((visibility("default"))) void SetTonemap(float val)           { g_tonemap = val; }
+    __attribute__((visibility("default"))) void SetOverlayRect(bool active, float x, float y, float w, float h) {
+        g_overlayActive = active;
+        g_overlayX = x;
+        g_overlayY = y;
+        g_overlayW = w;
+        g_overlayH = h;
+    }
     __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer), "Draw:%d | %dx%d | %s",
                  g_drawnFrames, g_lastW, g_lastH, g_statusStr);
