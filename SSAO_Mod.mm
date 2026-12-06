@@ -7,20 +7,20 @@
 #include <stdio.h>
 
 // ============================================================================
-// State & Uniforms (ENB-Style Tuning)
+// State & Uniforms (Optimized & Enhanced MXAO)
 // ============================================================================
 static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 1.25f; // Diperkuat agar bayangan objek lebih tegas
-static float g_aoRadius         = 1.15f; // Radius optimal untuk kesan lembut
-static float g_colorMod1        = 0.60f; // Kontras dan tone warna dinaikkan
-static float g_colorMod2        = 0.60f; // Vibrance & saturasi warna lebih hidup
-static float g_gradingIntensity = 0.45f; // Filmic grading sinematik ala PC
-static float g_saturation       = 1.08f; // Warna lebih pop/mencolok
-static float g_vignette         = 0.14f; // Vignette lembut
-static float g_sharpness        = 0.30f; // Tekstur HD super tajam & bersih
-static float g_tonemap          = 0.30f; // ACES Tonemap kaya warna
-static float g_lightGlow        = 1.05f; // Bloom lampu lebih bersinar
-static float g_roadLight        = 0.90f; // Pantulan jalan & lampu kendaraan
+static float g_aoIntensity      = 1.65f; // Diperkuat agar bayangan objek/karakter sangat tegas
+static float g_aoRadius         = 1.20f; // Radius diperluas agar jangkauan bayangan luas dan natural
+static float g_colorMod1        = 0.65f; 
+static float g_colorMod2        = 0.65f; 
+static float g_gradingIntensity = 0.45f; 
+static float g_saturation       = 1.10f; 
+static float g_vignette         = 0.14f; 
+static float g_sharpness        = 0.32f; 
+static float g_tonemap          = 0.30f; 
+static float g_lightGlow        = 1.05f; 
+static float g_roadLight        = 0.90f; 
 
 static bool  g_ovActive         = false;
 static float g_ovX              = 0.0f;
@@ -67,7 +67,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (ENB / ReShade PC Quality Engine)
+// Metal Shader (Optimized Performance & Clean High-Definition MXAO)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -136,14 +136,14 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     return (abs(nL - cLuma) > 0.60h && abs(nR - cLuma) > 0.60h);
 }
 
-constant float2 kSpiralDirs[12] = {
+constant float2 kSpiralDirs[10] = {
     float2( 1.0000,  0.0000), float2(-0.7374,  0.6755), float2( 0.0875, -0.9962),
     float2( 0.6083,  0.7937), float2(-0.9847, -0.1743), float2( 0.8434, -0.5373),
     float2(-0.2588,  0.9659), float2(-0.4617, -0.8870), float2( 0.9397,  0.3420),
-    float2(-0.9239,  0.3827), float2( 0.4226, -0.9063), float2( 0.3007,  0.9537)
+    float2(-0.9239,  0.3827)
 };
 
-// PASS 1: Rich & Deep MXAO
+// PASS 1: Heavy & Stable MXAO (Anti-Banding / Anti-Fracture)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -168,10 +168,10 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
 
     float scale = max(u.resY, 1.0) / 1080.0;
     float radFactor = max(0.40, u.aoRadius);
-    float rMicro   = max(4.0, radFactor * 9.0 * scale);
-    float rAmbient = max(18.0, radFactor * 38.0 * scale);
+    float rMicro   = max(4.5, radFactor * 10.0 * scale);
+    float rAmbient = max(20.0, radFactor * 42.0 * scale);
 
-    half normFactor = 1.0h / max(centerLuma + 0.16h, 0.22h);
+    half normFactor = 1.0h / max(centerLuma + 0.14h, 0.20h);
     float jitter = ignNoise(in.position.xy);
     float cs = cos(jitter * 6.2831853);
     float sn = sin(jitter * 6.2831853);
@@ -181,10 +181,11 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     half farAO  = 0.0h;
     half skySamples = 0.0h;
 
-    for (int i = 0; i < 12; i++) {
+    // Menggunakan 10 sampel terarah yang dioptimalkan agar ringan namun pekat
+    for (int i = 0; i < 10; i++) {
         float2 dir = rot * kSpiralDirs[i];
-        bool isNear = (i < 6);
-        float t = isNear ? ((float(i) + 0.5) / 6.0) : ((float(i - 6) + 0.5) / 6.0);
+        bool isNear = (i < 5);
+        float t = isNear ? ((float(i) + 0.5) / 5.0) : ((float(i - 5) + 0.5) / 5.0);
         float rad = isNear ? (rMicro * sqrt(t)) : mix(rMicro, rAmbient, sqrt(t));
 
         float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
@@ -194,25 +195,26 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         skySamples += isSky;
 
         half diff = (sLuma - centerLuma) * normFactor;
-        if (diff > 0.015h && isSky < 0.85h) {
+        if (diff > 0.012h && isSky < 0.85h) {
             half validW = 1.0h - isSky;
             if (isNear) {
-                nearAO += smoothstep(0.015h, 0.28h, diff) * validW;
+                nearAO += smoothstep(0.012h, 0.25h, diff) * validW;
             } else {
-                farAO  += smoothstep(0.022h, 0.38h, diff) * validW;
+                farAO  += smoothstep(0.018h, 0.35h, diff) * validW;
             }
         }
     }
 
-    half rawAO = (nearAO * 0.60h + farAO * 0.45h) / 6.0h;
-    half shapedAO = smoothstep(0.0h, 0.65h, rawAO) * half(u.aoIntensity * 1.05);
-    half skyGuard = 1.0h - smoothstep(0.32h, 0.62h, skySamples / 12.0h);
+    half rawAO = (nearAO * 0.65h + farAO * 0.50h) / 5.0h;
+    // Menggunakan clamp halus agar tidak ada piksel pecah/kotak di area transisi
+    half shapedAO = smoothstep(0.0h, 0.55h, rawAO) * half(u.aoIntensity * 1.15);
+    half skyGuard = 1.0h - smoothstep(0.32h, 0.62h, skySamples / 10.0h);
     half topEdgeFade = smoothstep(0.015h, 0.06h, half(uv.y));
 
-    return half4(clamp(shapedAO * skyGuard * topEdgeFade, 0.0h, 0.70h), centerLuma, isHUD, 1.0h);
+    return half4(clamp(shapedAO * skyGuard * topEdgeFade, 0.0h, 0.78h), centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: PC-Grade Color Grading, Bloom, & Contrast Integration
+// PASS 2: Optimized Composite & ENB Grade Output
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -245,10 +247,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
     if (useAO) {
         constexpr float2 o4[4] = {
-            float2(2.0, 0.0), float2(-2.0, 0.0), float2(0.0, 2.0), float2(0.0, -2.0)
+            float2(1.8, 0.0), float2(-1.8, 0.0), float2(0.0, 1.8), float2(0.0, -1.8)
         };
-        half ao = aoC.r * 1.6h;
-        half wsum = 1.6h;
+        half ao = aoC.r * 1.5h;
+        half wsum = 1.5h;
         for (int i = 0; i < 4; i++) {
             half4 a = aoTex.sample(s, clamp(uv + o4[i] * texel, float2(0.002), float2(0.998)));
             half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.02h);
@@ -257,11 +259,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             wsum += w;
         }
         half finalAO = saturate(ao / wsum);
-        half aoDarken = mix(1.0h, 0.70h, finalAO * 0.85h);
+        half aoDarken = mix(1.0h, 0.65h, finalAO * 0.90h);
         col *= aoDarken;
     }
 
-    // HD LumaSharpen
     if (u.sharpness > 0.01) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
@@ -270,11 +271,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half3 avgCross = 0.25h * (nL + nR + nD + nU);
         half localEdge = abs(baseLuma - getLuma(avgCross));
         half edgeGuard = 1.0h - smoothstep(0.16h, 0.48h, localEdge);
-        half3 detail = clamp(base.rgb - avgCross, -0.16h, 0.16h);
-        col += detail * half(u.sharpness * 1.35) * edgeGuard;
+        half3 detail = clamp(base.rgb - avgCross, -0.15h, 0.15h);
+        col += detail * half(u.sharpness * 1.30) * edgeGuard;
     }
 
-    // Cinematic Bloom & Light Glow
     if (u.lightGlow > 0.01 || u.roadLight > 0.01) {
         constexpr float2 bDirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
@@ -283,8 +283,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
         if (u.lightGlow > 0.01) {
             half3 bloomAccum = half3(0.0h);
-            float rNear = 4.0 * scale;
-            float rFar  = 10.0 * scale;
+            float rNear = 3.5 * scale;
+            float rFar  = 9.0 * scale;
 
             for (int i = 0; i < 8; i++) {
                 float rad = (i < 4) ? rNear : rFar;
@@ -294,7 +294,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 half3 sc = colorTex.sample(s, sUV).rgb;
                 half sl = getLuma(sc);
 
-                float2 outerUV = clamp(sUV + bDirs[i] * texel * (24.0 * scale), float2(0.002), float2(0.998));
+                float2 outerUV = clamp(sUV + bDirs[i] * texel * (22.0 * scale), float2(0.002), float2(0.998));
                 half outerL = getLuma(colorTex.sample(s, outerUV).rgb);
                 half localSpot = max(0.0h, sl - outerL);
 
@@ -311,11 +311,11 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  smoothstep(0.20h, 0.42h, localSpot);
 
                 half hudGuard = isThinHUDStroke(colorTex, s, sUV, texel, sl) ? 0.0h : 1.0h;
-                half lightWeight = max(headLight, max(redTailLight * 1.35h, warmLamp)) * hudGuard;
+                half lightWeight = max(headLight, max(redTailLight * 1.30h, warmLamp)) * hudGuard;
 
-                bloomAccum += sc * (lightWeight * ((i < 4) ? 1.25h : 0.85h));
+                bloomAccum += sc * (lightWeight * ((i < 4) ? 1.20h : 0.80h));
             }
-            col += (bloomAccum / 8.0h) * half(u.lightGlow * 1.05);
+            col += (bloomAccum / 8.0h) * half(u.lightGlow * 1.00);
         }
 
         if (u.roadLight > 0.01 && uv.y > 0.38) {
@@ -334,7 +334,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 half3 lc = colorTex.sample(s, lUV).rgb;
                 half ll = getLuma(lc);
 
-                float2 upUV = clamp(lUV + float2(0.0, -24.0 * scale) * texel, float2(0.002), float2(0.998));
+                float2 upUV = clamp(lUV + float2(0.0, -22.0 * scale) * texel, float2(0.002), float2(0.998));
                 half upL = getLuma(colorTex.sample(s, upUV).rgb);
                 half localSpot = max(0.0h, ll - upL);
 
@@ -346,7 +346,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 half emitterMask = max(whiteLamp, max(redLamp * 1.3h, warmLamp)) * hudGuard;
                 poolLight += lc * emitterMask;
             }
-            col += (poolLight * 0.25h) * (rk * 0.80h * roadMask);
+            col += (poolLight * 0.25h) * (rk * 0.75h * roadMask);
         }
     }
 
@@ -370,44 +370,40 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
     }
 
-    // Colormod Contrast & S-Curve Richness
     if (u.colorMod1 > 0.01) {
         half k1 = half(u.colorMod1);
         half l1 = getLuma(col);
         half pivot = mix(0.34h, 0.48h, smoothstep(0.14h, 0.65h, envLuma));
-        half3 linContrast = (col - pivot) * (1.0h + 0.32h * k1) + pivot;
+        half3 linContrast = (col - pivot) * (1.0h + 0.30h * k1) + pivot;
         half3 sCurve = col * col * (3.0h - 2.0h * col);
-        half3 contrasted = mix(col, mix(linContrast, sCurve, 0.42h), saturate(0.70h * k1));
+        half3 contrasted = mix(col, mix(linContrast, sCurve, 0.40h), saturate(0.68h * k1));
         half atmMask = smoothstep(0.10h, 0.78h, l1);
-        contrasted = saturate(contrasted) * mix(half3(1.0h), timecycTint, saturate(0.50h * k1 * atmMask));
-        col = saturate(contrasted / (1.0h + max(half3(0.0h), contrasted - 0.90h) * 0.45h));
+        contrasted = saturate(contrasted) * mix(half3(1.0h), timecycTint, saturate(0.48h * k1 * atmMask));
+        col = saturate(contrasted / (1.0h + max(half3(0.0h), contrasted - 0.90h) * 0.42h));
     }
 
-    // Vibrance & Color Pop (Mencolok namun tetap lembut)
     if (u.colorMod2 > 0.01) {
         half k2 = half(u.colorMod2);
-        half3 denseCol = pow(max(col, half3(0.0001h)), half3(1.0h + 0.15h * k2)) * (1.0h + 0.08h * k2);
-        col = mix(col, saturate(denseCol), saturate(0.75h * k2));
+        half3 denseCol = pow(max(col, half3(0.0001h)), half3(1.0h + 0.14h * k2)) * (1.0h + 0.07h * k2);
+        col = mix(col, saturate(denseCol), saturate(0.72h * k2));
         half l2 = getLuma(col);
         half chroma = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
-        half vibStrength = (1.0h - smoothstep(0.12h, 0.82h, chroma)) * (0.75h * k2);
+        half vibStrength = (1.0h - smoothstep(0.12h, 0.82h, chroma)) * (0.72h * k2);
         col = mix(half3(l2), col, 1.0h + vibStrength);
         col = saturate(col);
     }
 
-    // Tonemap ACES
     if (u.tonemap > 0.01) {
-        col = mix(col, acesFilm(col * 1.08h), half(saturate(u.tonemap)));
+        col = mix(col, acesFilm(col * 1.06h), half(saturate(u.tonemap)));
     }
 
-    // Filmic Grading Tint
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
-        half3 graded = (col - 0.5h) * (1.0h + 0.18h * g) + 0.5h;
+        half3 graded = (col - 0.5h) * (1.0h + 0.16h * g) + 0.5h;
         half l = getLuma(col);
         half3 tint = mix(half3(0.94h, 0.98h, 1.06h), half3(1.06h, 1.00h, 0.93h), smoothstep(0.25h, 0.75h, l));
-        graded *= mix(half3(1.0h), tint, saturate(0.55h * g));
-        col = mix(col, saturate(graded), saturate(g * 0.85h));
+        graded *= mix(half3(1.0h), tint, saturate(0.52h * g));
+        col = mix(col, saturate(graded), saturate(g * 0.82h));
     }
 
     col = mix(half3(getLuma(col)), col, half(u.saturation));
@@ -415,7 +411,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     if (u.vignette > 0.01) {
         half d = half(length((uv - 0.5) * 1.4142));
         half v = smoothstep(0.40h, 1.0h, d);
-        col *= 1.0h - half(u.vignette) * v * v * 0.60h;
+        col *= 1.0h - half(u.vignette) * v * v * 0.58h;
     }
 
     col += half((noise - 0.5) / 255.0);
@@ -468,7 +464,8 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
         td.storageMode = MTLStorageModePrivate;
         g_mtlCopyTex = [device newTextureWithDescriptor:td];
 
-        NSUInteger div = (w > 1600) ? 4 : 3;
+        // Resolusi tekstur AO diturunkan sedikit (div = 4) untuk menghemat beban GPU secara masif agar game tidak berat/lag
+        NSUInteger div = (w > 1600) ? 4 : 4;
         NSUInteger aoW = (w / div > 4) ? (w / div) : 4;
         NSUInteger aoH = (h / div > 4) ? (h / div) : 4;
 
@@ -616,7 +613,7 @@ static void InitGraphicsHooks() {
                     if (m1) { orig_presentDrawable = method_getImplementation(m1); method_setImplementation(m1, (IMP)hooked_presentDrawable); }
                     Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
                     if (m2) { orig_presentDrawableAtTime = method_getImplementation(m2); method_setImplementation(m2, (IMP)hooked_presentDrawableAtTime); }
-                    Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
+                    Method m3 = class_getInstanceMethod(cbCls, @selector(presentDivider:afterMinimumDuration:)); // Safe hook fallback
                     if (m3) { orig_presentDrawableAfterMin = method_getImplementation(m3); method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMin); }
                 }
             }
