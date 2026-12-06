@@ -14,6 +14,8 @@ static float g_aoIntensity      = 1.15f;
 static float g_aoRadius         = 1.00f;
 static float g_colorMod1        = 0.70f;
 static float g_colorMod2        = 0.60f;
+static float g_dofIntensity     = 0.85f;
+static float g_dofFocus         = 0.75f;
 static float g_gradingIntensity = 0.45f;
 static float g_saturation       = 1.05f;
 static float g_vignette         = 0.20f;
@@ -26,7 +28,7 @@ static int  g_lastH = 0;
 static char g_statusStr[64]    = "Siap";
 static char g_debugBuffer[256] = "";
 
-// 12 float = 48 byte (16-byte aligned untuk Metal constant buffer)
+// 16 float = 64 byte (16-byte aligned untuk Metal constant buffer)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -39,7 +41,11 @@ struct ShaderUniforms {
     float vignette;
     float sharpness;
     float tonemap;
+    float dofIntensity;
+    float dofFocus;
     float _pad0;
+    float _pad1;
+    float _pad2;
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
@@ -52,7 +58,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (ReShade MXAO + Timecyc-Adaptive ColorMod 1 & 2)
+// Metal Shader (ReShade MXAO + Depth Blur DOF + Timecyc ColorMod 1 & 2)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -70,7 +76,11 @@ struct Uniforms {
     float vignette;
     float sharpness;
     float tonemap;
+    float dofIntensity;
+    float dofFocus;
     float _pad0;
+    float _pad1;
+    float _pad2;
 };
 
 struct VertexOut {
@@ -109,6 +119,38 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     bool vertLine = (abs(nD - cLuma) > 0.54h && abs(nU - cLuma) > 0.54h);
     half maxJump = max(max(abs(nL - cLuma), abs(nR - cLuma)), max(abs(nD - cLuma), abs(nU - cLuma)));
     return (horzLine || vertLine || maxJump > 0.74h);
+}
+
+// Hitung Circle of Confusion (CoC) untuk Depth Blur latar belakang sambil menjaga subjek & HUD tetap tajam
+inline half computeDepthCoC(float2 uv, half3 sampleCol, half3 fogCol, float dofFocus) {
+    // 1. Lindungi area HUD utama (radar, chat kiri atas, uang/senjata kanan atas, teks bawah)
+    if ((uv.x < 0.22 && uv.y > 0.62) ||
+        (uv.x < 0.42 && uv.y < 0.42) ||
+        (uv.x > 0.62 && uv.y < 0.30) ||
+        (uv.y > 0.93)) {
+        return 0.0h;
+    }
+
+    // 2. Lindungi zona fokus subjek utama & kendaraan di tengah-bawah layar
+    float focusScale = clamp(dofFocus, 0.2, 1.5);
+    float2 subjDelta = float2((uv.x - 0.50) / (0.21 * focusScale),
+                              (uv.y - 0.58) / (0.25 * focusScale));
+    half subjectGuard = smoothstep(0.65h, 1.25h, half(length(subjDelta)));
+
+    // 3. Zona jarak jauh berdasarkan perspektif kamera GTA SA (area pohon & bukit kejauhan)
+    float farStart = mix(0.66, 0.46, saturate((focusScale - 0.2) / 1.3));
+    float farFull  = farStart - 0.14;
+    half distBand = smoothstep(0.02h, 0.10h, half(uv.y)) *
+                    (1.0h - smoothstep(half(farFull), half(farStart), half(uv.y)));
+
+    // 4. Deteksi kabut atmosfer jarak jauh (objek jauh menyatu dengan warna fog/horizon,
+    //    sedangkan bodi mobil/objek dekat punya kontras warna tinggi terhadap kabut)
+    half fogDist = length(sampleCol - fogCol);
+    half hazeWeight = 1.0h - smoothstep(0.16h, 0.54h, fogDist);
+
+    // Gabungkan perspektif jarak & atmosfer kabut
+    half coc = distBand * subjectGuard * mix(0.45h, 1.15h, hazeWeight);
+    return saturate(coc);
 }
 
 // PASS 1: ReShade-Style MXAO (3-Ring Micro-Crevice, Contact & Ambient Occlusion)
@@ -199,7 +241,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama (ReShade MXAO + Timecyc-Adaptive ColorMod 1 & 2)
+// PASS 2: Komposit Utama (MXAO + Depth Blur DOF + Timecyc ColorMod 1 & 2)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -208,6 +250,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
     float2 uv = in.uv;
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
+    float scale = max(u.resY, 1.0) / 1080.0;
 
     half4 base = colorTex.sample(s, uv);
     half baseLuma = getLuma(base.rgb);
@@ -227,7 +270,67 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 1. ReShade MXAO dengan 9-Tap Edge-Preserving Bilateral Blur
+    // Ekstraksi warna atmosfer & kabut horizon timecyc aktif (untuk DOF & ColorMod)
+    half3 timecycTint = half3(1.0h);
+    half3 horizonFog  = half3(0.65h);
+    half envLuma = 0.5h;
+    if (u.colorMod1 > 0.01 || u.colorMod2 > 0.01 || u.dofIntensity > 0.01) {
+        constexpr float2 envUVs[6] = {
+            float2(0.20, 0.16), float2(0.50, 0.14), float2(0.80, 0.16),
+            float2(0.25, 0.36), float2(0.75, 0.36), float2(0.50, 0.68)
+        };
+        half3 envAccum = half3(0.0h);
+        half envLumaSum = 0.0h;
+        for (int i = 0; i < 6; i++) {
+            half3 sc = colorTex.sample(s, envUVs[i]).rgb;
+            half sl = getLuma(sc);
+            half w = (i < 3) ? 1.35h : 0.75h;
+            envAccum += sc * w;
+            envLumaSum += sl * w;
+        }
+        half totalW = 6.30h;
+        half3 avgEnv = envAccum / totalW;
+        envLuma = max(envLumaSum / totalW, 0.08h);
+        horizonFog = avgEnv;
+
+        half3 rawTint = clamp(avgEnv / envLuma, half3(0.66h), half3(1.40h));
+        timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
+    }
+
+    // 1. Depth Blur / Depth of Field (DOF) Latar Belakang dengan CoC Gathering
+    half centerCoC = 0.0h;
+    if (u.dofIntensity > 0.01) {
+        centerCoC = computeDepthCoC(uv, col, horizonFog, u.dofFocus);
+        if (centerCoC > 0.02h) {
+            float maxBlurPx = u.dofIntensity * 13.5 * scale * float(centerCoC);
+            float angle0 = noise * 6.2831853;
+            half3 bokehAccum = col;
+            half bokehWeight = 1.0h;
+
+            for (int i = 0; i < 24; i++) {
+                float fi = float(i);
+                float r = sqrt((fi + 0.5) / 24.0);
+                float th = fi * 2.3999632 + angle0;
+                float2 offset = float2(cos(th), sin(th)) * texel * (maxBlurPx * r);
+                float2 sUV = clamp(uv + offset, float2(0.002), float2(0.998));
+
+                half3 sCol = colorTex.sample(s, sUV).rgb;
+                half sLuma = getLuma(sCol);
+                if (!isThinHUDStroke(colorTex, s, sUV, texel, sLuma)) {
+                    half tapCoC = computeDepthCoC(sUV, sCol, horizonFog, u.dofFocus);
+                    // Hanya gabungkan sampel yang juga berada di latar belakang (mencegah subjek tajam meleber)
+                    half w = smoothstep(0.05h, 0.35h, tapCoC);
+                    if (w > 0.01h) {
+                        bokehAccum += sCol * w;
+                        bokehWeight += w;
+                    }
+                }
+            }
+            col = bokehAccum / bokehWeight;
+        }
+    }
+
+    // 2. ReShade MXAO dengan 9-Tap Edge-Preserving Bilateral Blur
     if (useAO) {
         constexpr float2 o8[8] = {
             float2( 1.8,  0.0), float2(-1.8,  0.0), float2( 0.0,  1.8), float2( 0.0, -1.8),
@@ -249,79 +352,47 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, shadowRich, saturate(finalAO * 1.05h)) * aoDarken;
     }
 
-    // 2. Adaptive Sharpen
-    if (u.sharpness > 0.01) {
+    // 3. Adaptive Sharpen (hanya pada objek fokus depan, tidak menajamkan area blur DOF)
+    if (u.sharpness > 0.01 && centerCoC < 0.25h) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
         half3 nD = colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb;
         half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
         half3 blur = 0.25h * (nL + nR + nD + nU);
         half edgeMag = abs(baseLuma - getLuma(blur));
-        half edgeGuard = 1.0h - smoothstep(0.20h, 0.55h, edgeMag);
+        half edgeGuard = (1.0h - smoothstep(0.20h, 0.55h, edgeMag)) * (1.0h - centerCoC * 4.0h);
         half3 detail = clamp(base.rgb - blur, -0.14h, 0.14h);
         col += detail * half(u.sharpness * 1.20) * edgeGuard;
     }
 
-    // Ekstraksi warna & pencahayaan timecyc aktif dari atmosfer layar (jika ColorMod 1/2 aktif)
-    half3 timecycTint = half3(1.0h);
-    half envLuma = 0.5h;
-    if (u.colorMod1 > 0.01 || u.colorMod2 > 0.01) {
-        constexpr float2 envUVs[6] = {
-            float2(0.20, 0.16), float2(0.50, 0.14), float2(0.80, 0.16),
-            float2(0.25, 0.42), float2(0.75, 0.42), float2(0.50, 0.68)
-        };
-        half3 envAccum = half3(0.0h);
-        half envLumaSum = 0.0h;
-        for (int i = 0; i < 6; i++) {
-            half3 sc = colorTex.sample(s, envUVs[i]).rgb;
-            half sl = getLuma(sc);
-            half w = (i < 3) ? 1.35h : 0.75h;
-            envAccum += sc * w;
-            envLumaSum += sl * w;
-        }
-        half totalW = 6.30h;
-        half3 avgEnv = envAccum / totalW;
-        envLuma = max(envLumaSum / totalW, 0.08h);
-
-        // Normalisasi warna dominan timecyc agar memperkuat atmosfer tanpa merusak kecerahan
-        half3 rawTint = clamp(avgEnv / envLuma, half3(0.66h), half3(1.40h));
-        timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
-    }
-
-    // 3. ReShade ColorMod 1 (Dynamic Timecyc Contrast, Deep Blacks & Atmosphere Reinforcement)
+    // 4. ReShade ColorMod 1 (Dynamic Timecyc Contrast, Deep Blacks & Atmosphere Reinforcement)
     if (u.colorMod1 > 0.01) {
         half k1 = half(u.colorMod1);
         half l1 = getLuma(col);
 
-        // Pivot kontras otomatis mengikuti kecerahan timecyc (malam lebih rendah, siang lebih tinggi)
         half pivot = mix(0.32h, 0.50h, smoothstep(0.14h, 0.65h, envLuma));
         half contrastGain = 1.0h + 0.34h * k1;
 
-        // Kurva kontras per-kanal + luma S-curve agar bayangan dalam dan cahaya menonjol
         half3 linContrast = (col - pivot) * contrastGain + pivot;
         half3 sCurve = col * col * (3.0h - 2.0h * col);
         half3 contrasted = mix(col, mix(linContrast, sCurve, 0.42h), saturate(0.72h * k1));
 
-        // Perkuat atmosfer warna sesuai timecyc pada area midtone & highlight
         half atmMask = smoothstep(0.08h, 0.78h, l1);
         half3 timecycBoost = mix(half3(1.0h), timecycTint, saturate(0.52h * k1 * atmMask));
         contrasted = saturate(contrasted) * timecycBoost;
 
-        // Jaga agar puncak highlight tidak mudah clip putih polos
         col = contrasted / (1.0h + max(half3(0.0h), contrasted - 0.92h) * 0.45h);
         col = saturate(col);
     }
 
-    // 4. ReShade ColorMod 2 (Chromatic Density, Deep Vibrance & Specular Timecyc Tint)
+    // 5. ReShade ColorMod 2 (Chromatic Density, Deep Vibrance & Specular Timecyc Tint)
     if (u.colorMod2 > 0.01) {
         half k2 = half(u.colorMod2);
         half l2 = getLuma(col);
 
-        // 1) Color Density (memperdalam kepekatan warna cat kendaraan, rumput, & langit ala colormod.asi)
         half3 denseCol = pow(max(col, half3(0.0001h)), half3(1.0h + 0.16h * k2)) * (1.0h + 0.08h * k2);
         col = mix(col, saturate(denseCol), saturate(0.75h * k2));
 
-        // 2) Smart Vibrance: mengangkat saturasi warna sedang/redup tanpa memecah warna yang sudah pekat
         l2 = getLuma(col);
         half maxC = max(col.r, max(col.g, col.b));
         half minC = min(col.r, min(col.g, col.b));
@@ -329,18 +400,17 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half vibStrength = (1.0h - smoothstep(0.15h, 0.85h, chroma)) * (0.68h * k2);
         col = mix(half3(l2), col, 1.0h + vibStrength);
 
-        // 3) Specular & Highlight Color Infusion mengikuti timecyc player
         half highMask = smoothstep(0.45h, 0.92h, l2);
         col *= mix(half3(1.0h), timecycTint, saturate(0.32h * k2 * highMask));
         col = saturate(col);
     }
 
-    // 5. Filmic ACES Tonemap
+    // 6. Filmic ACES Tonemap
     if (u.tonemap > 0.01) {
         col = mix(col, acesFilm(col * 1.04h), half(saturate(u.tonemap)));
     }
 
-    // 6. Color Grading
+    // 7. Color Grading
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
         half3 graded = (col - 0.5h) * (1.0h + 0.16h * g) + 0.5h;
@@ -350,7 +420,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, saturate(graded), saturate(g * 0.75h));
     }
 
-    // 7. Saturation & Vignette
+    // 8. Saturation & Vignette
     col = mix(half3(getLuma(col)), col, half(u.saturation));
 
     if (u.vignette > 0.01) {
@@ -443,6 +513,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         if (!rpdCls) return;
 
         bool runAOPass = (g_aoIntensity > 0.01f);
+        bool runDOF    = (g_dofIntensity > 0.01f);
 
         id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
         if (!blit) return;
@@ -453,7 +524,8 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         ShaderUniforms u = {
             g_aoIntensity, g_aoRadius, g_colorMod1, g_colorMod2,
             g_gradingIntensity, (float)w, (float)h, g_saturation,
-            g_vignette, g_sharpness, g_tonemap, 0.0f
+            g_vignette, g_sharpness, g_tonemap, g_dofIntensity,
+            g_dofFocus, 0.0f, 0.0f, 0.0f
         };
 
         if (runAOPass) {
@@ -484,7 +556,15 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [compEnc endEncoding];
 
         g_drawnFrames++;
-        snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "MXAO + Timecyc ColorMod" : "Timecyc ColorMod");
+        if (runAOPass && runDOF) {
+            snprintf(g_statusStr, sizeof(g_statusStr), "MXAO + DOF + ColorMod");
+        } else if (runAOPass) {
+            snprintf(g_statusStr, sizeof(g_statusStr), "MXAO + ColorMod");
+        } else if (runDOF) {
+            snprintf(g_statusStr, sizeof(g_statusStr), "DOF + ColorMod");
+        } else {
+            snprintf(g_statusStr, sizeof(g_statusStr), "Timecyc ColorMod");
+        }
     }
 }
 
@@ -497,6 +577,8 @@ extern "C" {
     __attribute__((visibility("default"))) void SetSSAORadius(float val)        { g_aoRadius = val; }
     __attribute__((visibility("default"))) void SetColorMod1(float val)         { g_colorMod1 = val; }
     __attribute__((visibility("default"))) void SetColorMod2(float val)         { g_colorMod2 = val; }
+    __attribute__((visibility("default"))) void SetDOFIntensity(float val)      { g_dofIntensity = val; }
+    __attribute__((visibility("default"))) void SetDOFFocus(float val)          { g_dofFocus = val; }
     __attribute__((visibility("default"))) void SetGradingIntensity(float val)  { g_gradingIntensity = val; }
     __attribute__((visibility("default"))) void SetSaturation(float val)        { g_saturation = val; }
     __attribute__((visibility("default"))) void SetVignette(float val)          { g_vignette = val; }
