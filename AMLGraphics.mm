@@ -1,15 +1,21 @@
 #import <Foundation/Foundation.h>
 #import <OpenGLES/EAGL.h>
-#import <OpenGLES/ES2/gl.h>
-#import <OpenGLES/ES2/glext.h>
+#import <OpenGLES/ES3/gl.h>
+#import <OpenGLES/ES3/glext.h>
 #import <objc/runtime.h>
-#import <dlfcn.h>
+#import <stdio.h>
 
 static GLuint gProgram = 0;
 static GLuint gScreenTex = 0;
+static GLuint gCopyFBO = 0;
 static GLuint gVBO = 0;
 static GLint gTexWidth = 0;
 static GLint gTexHeight = 0;
+
+// Diagnostik real-time untuk ditampilkan di menu Lua
+static uint64_t gFrameCount = 0;
+static GLenum   gLastGLError = GL_NO_ERROR;
+static char     gDebugBuffer[128] = "Menunggu frame render...";
 
 // Variabel kontrol yang terhubung ke Lua FFI
 static bool  gAMLEnabled  = false;
@@ -21,9 +27,6 @@ static float gAMLWarmth   = 0.40f;
 
 static bool  gOverlayActive = false;
 static float gOverlayX = 0.0f, gOverlayY = 0.0f, gOverlayW = 0.0f, gOverlayH = 0.0f;
-
-typedef void (*PFN_glBindVertexArrayOES)(GLuint array);
-static PFN_glBindVertexArrayOES pfnBindVertexArrayOES = NULL;
 
 extern "C" {
     __attribute__((visibility("default"))) void SetAMLEnabled(bool enabled) {
@@ -50,6 +53,13 @@ extern "C" {
         gOverlayY = y;
         gOverlayW = w;
         gOverlayH = h;
+    }
+    __attribute__((visibility("default"))) const char* GetAMLDebugInfo(void) {
+        snprintf(gDebugBuffer, sizeof(gDebugBuffer), "Hook: %s | Frame: %llu | Res: %dx%d | GL: 0x%X",
+                 (gFrameCount > 0) ? "AKTIF" : "MENUNGGU",
+                 (unsigned long long)gFrameCount,
+                 gTexWidth, gTexHeight, gLastGLError);
+        return gDebugBuffer;
     }
 }
 
@@ -120,7 +130,7 @@ vec3 applyVibrance(vec3 color, float vib) {
 void main() {
     vec3 baseColor = texture2D(uScreenTex, vUV).rgb;
 
-    // Jangan ubah warna area jendela menu ImGui agar tetap jernih dibaca
+    // Area menu ImGui tetap jernih tanpa distorsi warna
     if (uOverlayActive > 0.5) {
         if (vUV.x >= uOverlayRect.x && vUV.x <= (uOverlayRect.x + uOverlayRect.z) &&
             vUV.y >= uOverlayRect.y && vUV.y <= (uOverlayRect.y + uOverlayRect.w)) {
@@ -129,7 +139,7 @@ void main() {
         }
     }
 
-    // 1. Sharpening tekstur jalan & bangunan
+    // 1. Sharpening detail tekstur jalan & kendaraan
     vec3 color = applySharpen(baseColor, vUV, uTexelSize, uSharpen);
 
     // 2. Radiosity / Sky Bloom ala AML
@@ -142,8 +152,8 @@ void main() {
     color = (color - 0.5) * uContrast + 0.5;
 
     // 5. SkyGfx Sun Warmth & Sky Tint
-    color.r *= (1.0 + uWarmth * 0.14);
-    color.g *= (1.0 + uWarmth * 0.04);
+    color.r *= (1.0 + uWarmth * 0.15);
+    color.g *= (1.0 + uWarmth * 0.05);
     color.b *= (1.0 - uWarmth * 0.05);
 
     gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
@@ -164,10 +174,6 @@ static GLuint compileShader(GLenum type, const char *src) {
 }
 
 static void initPipelineIfNeeded(GLint width, GLint height) {
-    if (!pfnBindVertexArrayOES) {
-        pfnBindVertexArrayOES = (PFN_glBindVertexArrayOES)dlsym(RTLD_DEFAULT, "glBindVertexArrayOES");
-    }
-
     if (gProgram == 0) {
         GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader);
         GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
@@ -195,8 +201,10 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
         glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
     }
 
-    if (gScreenTex == 0 || gTexWidth != width || gTexHeight != height) {
+    if (gScreenTex == 0 || gCopyFBO == 0 || gTexWidth != width || gTexHeight != height) {
         if (gScreenTex != 0) glDeleteTextures(1, &gScreenTex);
+        if (gCopyFBO != 0) glDeleteFramebuffers(1, &gCopyFBO);
+
         glGenTextures(1, &gScreenTex);
         glBindTexture(GL_TEXTURE_2D, gScreenTex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -204,6 +212,11 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+        glGenFramebuffers(1, &gCopyFBO);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gCopyFBO);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gScreenTex, 0);
+
         gTexWidth = width;
         gTexHeight = height;
     }
@@ -216,17 +229,23 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
 @implementation EAGLContext (AMLGraphicsHook)
 
 - (BOOL)aml_presentRenderbuffer:(NSUInteger)target {
+    gFrameCount++;
+
     if (gAMLEnabled) {
         [EAGLContext setCurrentContext:self];
 
-        // Ambil dimensi dari Color Attachment 0 milik Framebuffer yang sedang aktif
-        GLint width = 0, height = 0;
-        GLint prevRB = 0;
+        // Bersihkan antrian error GL lama
+        while (glGetError() != GL_NO_ERROR) {}
+
+        GLint prevDrawFBO = 0, prevReadFBO = 0, prevRB = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFBO);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFBO);
         glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRB);
 
+        GLint width = 0, height = 0;
         GLint attachType = 0, attachName = 0;
-        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachType);
-        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachName);
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachType);
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachName);
 
         if (attachType == GL_RENDERBUFFER && attachName != 0) {
             glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)attachName);
@@ -249,7 +268,7 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
             glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
             glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVBO);
-            glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prevVAO);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
 
             GLboolean wasDepthTest = glIsEnabled(GL_DEPTH_TEST);
             GLboolean wasBlend     = glIsEnabled(GL_BLEND);
@@ -258,19 +277,36 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
 
             initPipelineIfNeeded(width, height);
 
-            if (gProgram != 0 && gScreenTex != 0 && gVBO != 0) {
-                if (pfnBindVertexArrayOES) pfnBindVertexArrayOES(0);
-
-                glViewport(0, 0, width, height);
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, gScreenTex);
-
-                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
-
+            if (gProgram != 0 && gScreenTex != 0 && gCopyFBO != 0 && gVBO != 0) {
                 glDisable(GL_DEPTH_TEST);
                 glDisable(GL_BLEND);
                 glDisable(GL_CULL_FACE);
                 glDisable(GL_SCISSOR_TEST);
+
+                // Salin layar aktif (BGRA / MSAA) ke gScreenTex (RGBA) via glBlitFramebuffer
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevDrawFBO);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gCopyFBO);
+                glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+                GLenum err = glGetError();
+                if (err != GL_NO_ERROR) {
+                    // Fallback jika konteks berjalan di mode ES 2.0
+                    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevDrawFBO);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, gScreenTex);
+                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+                    err = glGetError();
+                }
+                gLastGLError = err;
+
+                // Gambar kembali hasil shader AML ke framebuffer layar
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFBO);
+                glBindVertexArray(0);
+                glViewport(0, 0, width, height);
+
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, gScreenTex);
 
                 glUseProgram(gProgram);
                 glUniform1i(glGetUniformLocation(gProgram, "uScreenTex"), 0);
@@ -294,7 +330,9 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
                 glDisableVertexAttribArray(1);
             }
 
-            if (pfnBindVertexArrayOES) pfnBindVertexArrayOES(prevVAO);
+            glBindVertexArray((GLuint)prevVAO);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFBO);
             glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
 
             if (wasDepthTest) glEnable(GL_DEPTH_TEST);
@@ -316,13 +354,16 @@ static void initPipelineIfNeeded(GLint width, GLint height) {
 
 __attribute__((constructor))
 static void initializeAMLGraphics() {
-    Class cls = objc_getClass("EAGLContext");
-    if (!cls) return;
+    // Pasang swizzle setelah SSAO_Mod selesai inisialisasi agar rantai render tidak tertimpa
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        Class cls = objc_getClass("EAGLContext");
+        if (!cls) return;
 
-    Method origMethod = class_getInstanceMethod(cls, @selector(presentRenderbuffer:));
-    Method hookMethod = class_getInstanceMethod(cls, @selector(aml_presentRenderbuffer:));
+        Method origMethod = class_getInstanceMethod(cls, @selector(presentRenderbuffer:));
+        Method hookMethod = class_getInstanceMethod(cls, @selector(aml_presentRenderbuffer:));
 
-    if (origMethod && hookMethod) {
-        method_exchangeImplementations(origMethod, hookMethod);
-    }
+        if (origMethod && hookMethod) {
+            method_exchangeImplementations(origMethod, hookMethod);
+        }
+    });
 }
