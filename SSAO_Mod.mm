@@ -12,13 +12,13 @@
 static bool  g_shaderEnabled    = false;
 static float g_aoIntensity      = 1.15f;
 static float g_aoRadius         = 1.00f;
-static float g_colorMod1        = 0.55f;
-static float g_colorMod2        = 0.45f;
-static float g_gradingIntensity = 0.50f;
+static float g_colorMod1        = 0.70f;
+static float g_colorMod2        = 0.60f;
+static float g_gradingIntensity = 0.45f;
 static float g_saturation       = 1.05f;
 static float g_vignette         = 0.20f;
 static float g_sharpness        = 0.25f;
-static float g_tonemap          = 0.30f;
+static float g_tonemap          = 0.28f;
 
 static volatile int g_drawnFrames = 0;
 static int  g_lastW = 0;
@@ -52,7 +52,7 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (ReShade-Style MXAO + ColorMod 1 & ColorMod 2)
+// Metal Shader (ReShade MXAO + Timecyc-Adaptive ColorMod 1 & 2)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
 #include <metal_stdlib>
@@ -126,16 +126,15 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
 
-    // Hanya tolak area langit murni di bagian atas layar, permukaan terang tetap menerima MXAO
     bool inUpperHalf = (uv.y < 0.52);
     if (inUpperHalf && centerLuma > 0.78h) {
         return half4(0.0h, centerLuma, isHUD, 1.0h);
     }
 
     float scale = max(u.resY, 1.0) / 1080.0;
-    float rMicro   = max(2.2, u.aoRadius * 5.0 * scale);   // Celah bodi, lipatan, pinggir trotoar
-    float rContact = max(6.5, u.aoRadius * 15.5 * scale);  // Kolong mobil, ban, sepatu
-    float rAmbient = max(14.0, u.aoRadius * 30.0 * scale); // Sudut bangunan, bawah jembatan
+    float rMicro   = max(2.2, u.aoRadius * 5.0 * scale);
+    float rContact = max(6.5, u.aoRadius * 15.5 * scale);
+    float rAmbient = max(14.0, u.aoRadius * 30.0 * scale);
 
     half normFactor = 1.0h / max(centerLuma + 0.14h, 0.20h);
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
@@ -166,7 +165,6 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
         half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
 
-        // Tandai sampel langit terang di paruh atas agar siluet kepala/kabel tidak ber-halo
         half isSkyNeighbor = (sUV.y < 0.52) ? smoothstep(0.72h, 0.86h, sLuma) : smoothstep(0.86h, 0.96h, sLuma);
         skySamples += isSkyNeighbor;
 
@@ -190,11 +188,9 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     contactAO /= 10.0h;
     ambientAO /= 6.0h;
 
-    // Kombinasi khas ReShade MXAO: tajam di titik kontak, lembut di area luas
     half rawAO = microAO * 0.58h + contactAO * 0.62h + ambientAO * 0.38h;
     half shapedAO = pow(saturate(rawAO), 0.80h) * half(u.aoIntensity * 1.48);
 
-    // Redam hanya jika mayoritas sampel di sekitar piksel adalah langit terang
     half skyRatio = skySamples / 24.0h;
     half skyGuard = 1.0h - smoothstep(0.32h, 0.62h, skyRatio);
     half topEdgeFade = smoothstep(0.015h, 0.07h, half(uv.y));
@@ -203,7 +199,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(occlusion, centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit Utama (ReShade MXAO + ColorMod 1 & 2 + Post-Process)
+// PASS 2: Komposit Utama (ReShade MXAO + Timecyc-Adaptive ColorMod 1 & 2)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -248,7 +244,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             wsum += w;
         }
         half finalAO = saturate(ao / wsum);
-        // Penerapan bayangan ala ReShade MXAO (gelap pekat di kontak, menjaga saturasi warna)
         half aoDarken = pow(max(1.0h - finalAO, 0.12h), 1.18h);
         half3 shadowRich = pow(max(col, half3(0.0001h)), half3(1.0h + finalAO * 0.28h));
         col = mix(col, shadowRich, saturate(finalAO * 1.05h)) * aoDarken;
@@ -267,33 +262,77 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 1.20) * edgeGuard;
     }
 
-    // 3. ReShade ColorMod 1 (Kurva Kontras & Keseimbangan Cahaya Hangat/Sejuk)
+    // Ekstraksi warna & pencahayaan timecyc aktif dari atmosfer layar (jika ColorMod 1/2 aktif)
+    half3 timecycTint = half3(1.0h);
+    half envLuma = 0.5h;
+    if (u.colorMod1 > 0.01 || u.colorMod2 > 0.01) {
+        constexpr float2 envUVs[6] = {
+            float2(0.20, 0.16), float2(0.50, 0.14), float2(0.80, 0.16),
+            float2(0.25, 0.42), float2(0.75, 0.42), float2(0.50, 0.68)
+        };
+        half3 envAccum = half3(0.0h);
+        half envLumaSum = 0.0h;
+        for (int i = 0; i < 6; i++) {
+            half3 sc = colorTex.sample(s, envUVs[i]).rgb;
+            half sl = getLuma(sc);
+            half w = (i < 3) ? 1.35h : 0.75h;
+            envAccum += sc * w;
+            envLumaSum += sl * w;
+        }
+        half totalW = 6.30h;
+        half3 avgEnv = envAccum / totalW;
+        envLuma = max(envLumaSum / totalW, 0.08h);
+
+        // Normalisasi warna dominan timecyc agar memperkuat atmosfer tanpa merusak kecerahan
+        half3 rawTint = clamp(avgEnv / envLuma, half3(0.66h), half3(1.40h));
+        timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
+    }
+
+    // 3. ReShade ColorMod 1 (Dynamic Timecyc Contrast, Deep Blacks & Atmosphere Reinforcement)
     if (u.colorMod1 > 0.01) {
         half k1 = half(u.colorMod1);
         half l1 = getLuma(col);
+
+        // Pivot kontras otomatis mengikuti kecerahan timecyc (malam lebih rendah, siang lebih tinggi)
+        half pivot = mix(0.32h, 0.50h, smoothstep(0.14h, 0.65h, envLuma));
+        half contrastGain = 1.0h + 0.34h * k1;
+
+        // Kurva kontras per-kanal + luma S-curve agar bayangan dalam dan cahaya menonjol
+        half3 linContrast = (col - pivot) * contrastGain + pivot;
         half3 sCurve = col * col * (3.0h - 2.0h * col);
-        half3 contrasted = mix(col, sCurve, saturate(0.26h * k1));
-        half3 balance = mix(half3(0.955h, 0.985h, 1.045h), half3(1.045h, 1.012h, 0.950h), smoothstep(0.20h, 0.80h, l1));
-        contrasted *= mix(half3(1.0h), balance, saturate(0.65h * k1));
-        contrasted *= (1.0h + 0.04h * k1);
-        col = saturate(contrasted);
+        half3 contrasted = mix(col, mix(linContrast, sCurve, 0.42h), saturate(0.72h * k1));
+
+        // Perkuat atmosfer warna sesuai timecyc pada area midtone & highlight
+        half atmMask = smoothstep(0.08h, 0.78h, l1);
+        half3 timecycBoost = mix(half3(1.0h), timecycTint, saturate(0.52h * k1 * atmMask));
+        contrasted = saturate(contrasted) * timecycBoost;
+
+        // Jaga agar puncak highlight tidak mudah clip putih polos
+        col = contrasted / (1.0h + max(half3(0.0h), contrasted - 0.92h) * 0.45h);
+        col = saturate(col);
     }
 
-    // 4. ReShade ColorMod 2 (Smart Vibrance & Filmic Color Separation)
+    // 4. ReShade ColorMod 2 (Chromatic Density, Deep Vibrance & Specular Timecyc Tint)
     if (u.colorMod2 > 0.01) {
         half k2 = half(u.colorMod2);
         half l2 = getLuma(col);
+
+        // 1) Color Density (memperdalam kepekatan warna cat kendaraan, rumput, & langit ala colormod.asi)
+        half3 denseCol = pow(max(col, half3(0.0001h)), half3(1.0h + 0.16h * k2)) * (1.0h + 0.08h * k2);
+        col = mix(col, saturate(denseCol), saturate(0.75h * k2));
+
+        // 2) Smart Vibrance: mengangkat saturasi warna sedang/redup tanpa memecah warna yang sudah pekat
+        l2 = getLuma(col);
         half maxC = max(col.r, max(col.g, col.b));
         half minC = min(col.r, min(col.g, col.b));
-        half satAmt = maxC - minC;
-        half vibBoost = (1.0h - satAmt) * (0.48h * k2);
-        col = mix(half3(l2), col, 1.0h + vibBoost);
-        half3 filmShift = half3(
-            col.r + (col.r - l2) * 0.08h * k2,
-            col.g + (col.g - l2) * 0.04h * k2,
-            col.b + (l2 - col.b) * -0.06h * k2
-        );
-        col = saturate(mix(col, filmShift, saturate(k2 * 0.70h)));
+        half chroma = maxC - minC;
+        half vibStrength = (1.0h - smoothstep(0.15h, 0.85h, chroma)) * (0.68h * k2);
+        col = mix(half3(l2), col, 1.0h + vibStrength);
+
+        // 3) Specular & Highlight Color Infusion mengikuti timecyc player
+        half highMask = smoothstep(0.45h, 0.92h, l2);
+        col *= mix(half3(1.0h), timecycTint, saturate(0.32h * k2 * highMask));
+        col = saturate(col);
     }
 
     // 5. Filmic ACES Tonemap
@@ -445,7 +484,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [compEnc endEncoding];
 
         g_drawnFrames++;
-        snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "ReShade MXAO + ColorMod" : "ColorMod (1-Pass)");
+        snprintf(g_statusStr, sizeof(g_statusStr), runAOPass ? "MXAO + Timecyc ColorMod" : "Timecyc ColorMod");
     }
 }
 
