@@ -7,20 +7,20 @@
 #include <stdio.h>
 
 // ============================================================================
-// State & Uniforms
+// State & Uniforms (ENB-Style Tuning)
 // ============================================================================
 static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 1.00f; // Disesuaikan agar lebih halus natural
-static float g_aoRadius         = 1.20f; // Radius diperluas agar lembut
-static float g_colorMod1        = 0.45f;
-static float g_colorMod2        = 0.45f;
-static float g_gradingIntensity = 0.30f;
-static float g_saturation       = 1.04f;
-static float g_vignette         = 0.12f;
-static float g_sharpness        = 0.20f;
-static float g_tonemap          = 0.20f;
-static float g_lightGlow        = 0.85f;
-static float g_roadLight        = 0.75f;
+static float g_aoIntensity      = 1.25f; // Diperkuat agar bayangan objek lebih tegas
+static float g_aoRadius         = 1.15f; // Radius optimal untuk kesan lembut
+static float g_colorMod1        = 0.60f; // Kontras dan tone warna dinaikkan
+static float g_colorMod2        = 0.60f; // Vibrance & saturasi warna lebih hidup
+static float g_gradingIntensity = 0.45f; // Filmic grading sinematik ala PC
+static float g_saturation       = 1.08f; // Warna lebih pop/mencolok
+static float g_vignette         = 0.14f; // Vignette lembut
+static float g_sharpness        = 0.30f; // Tekstur HD super tajam & bersih
+static float g_tonemap          = 0.30f; // ACES Tonemap kaya warna
+static float g_lightGlow        = 1.05f; // Bloom lampu lebih bersinar
+static float g_roadLight        = 0.90f; // Pantulan jalan & lampu kendaraan
 
 static bool  g_ovActive         = false;
 static float g_ovX              = 0.0f;
@@ -67,10 +67,10 @@ static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
 // ============================================================================
-// Metal Shader (Ultra-Soft Natural MXAO Blending)
+// Metal Shader (ENB / ReShade PC Quality Engine)
 // ============================================================================
 static const char kMetalShaderCStr[] = R"METAL(
-#import <metal_stdlib>
+#include <metal_stdlib>
 using namespace metal;
 
 struct Uniforms {
@@ -143,7 +143,7 @@ constant float2 kSpiralDirs[12] = {
     float2(-0.9239,  0.3827), float2( 0.4226, -0.9063), float2( 0.3007,  0.9537)
 };
 
-// PASS 1: Ultra-Soft Natural Ambient Occlusion
+// PASS 1: Rich & Deep MXAO
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -171,7 +171,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     float rMicro   = max(4.0, radFactor * 9.0 * scale);
     float rAmbient = max(18.0, radFactor * 38.0 * scale);
 
-    half normFactor = 1.0h / max(centerLuma + 0.20h, 0.25h);
+    half normFactor = 1.0h / max(centerLuma + 0.16h, 0.22h);
     float jitter = ignNoise(in.position.xy);
     float cs = cos(jitter * 6.2831853);
     float sn = sin(jitter * 6.2831853);
@@ -194,26 +194,25 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
         skySamples += isSky;
 
         half diff = (sLuma - centerLuma) * normFactor;
-        if (diff > 0.02h && isSky < 0.85h) {
+        if (diff > 0.015h && isSky < 0.85h) {
             half validW = 1.0h - isSky;
             if (isNear) {
-                nearAO += smoothstep(0.02h, 0.28h, diff) * validW;
+                nearAO += smoothstep(0.015h, 0.28h, diff) * validW;
             } else {
-                farAO  += smoothstep(0.03h, 0.38h, diff) * validW;
+                farAO  += smoothstep(0.022h, 0.38h, diff) * validW;
             }
         }
     }
 
-    half rawAO = (nearAO * 0.55h + farAO * 0.45h) / 6.0h;
-    // Kurva smoothstep lembut agar bayangan karakter & objek tidak pekat/kaku
-    half shapedAO = smoothstep(0.0h, 0.65h, rawAO) * half(u.aoIntensity * 0.85);
+    half rawAO = (nearAO * 0.60h + farAO * 0.45h) / 6.0h;
+    half shapedAO = smoothstep(0.0h, 0.65h, rawAO) * half(u.aoIntensity * 1.05);
     half skyGuard = 1.0h - smoothstep(0.32h, 0.62h, skySamples / 12.0h);
     half topEdgeFade = smoothstep(0.015h, 0.06h, half(uv.y));
 
-    return half4(clamp(shapedAO * skyGuard * topEdgeFade, 0.0h, 0.55h), centerLuma, isHUD, 1.0h);
+    return half4(clamp(shapedAO * skyGuard * topEdgeFade, 0.0h, 0.70h), centerLuma, isHUD, 1.0h);
 }
 
-// PASS 2: Komposit dengan Soft Gradient Blending
+// PASS 2: PC-Grade Color Grading, Bloom, & Contrast Integration
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -244,25 +243,25 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // Soft Ambient Occlusion Integration
     if (useAO) {
         constexpr float2 o4[4] = {
-            float2(2.2, 0.0), float2(-2.2, 0.0), float2(0.0, 2.2), float2(0.0, -2.2)
+            float2(2.0, 0.0), float2(-2.0, 0.0), float2(0.0, 2.0), float2(0.0, -2.0)
         };
-        half ao = aoC.r * 1.5h;
-        half wsum = 1.5h;
+        half ao = aoC.r * 1.6h;
+        half wsum = 1.6h;
         for (int i = 0; i < 4; i++) {
             half4 a = aoTex.sample(s, clamp(uv + o4[i] * texel, float2(0.002), float2(0.998)));
             half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.02h);
-            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + lumaDiff * 15.0h));
+            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + lumaDiff * 16.0h));
             ao += a.r * w;
             wsum += w;
         }
         half finalAO = saturate(ao / wsum);
-        half aoDarken = mix(1.0h, 0.78h, finalAO * 0.75h);
+        half aoDarken = mix(1.0h, 0.70h, finalAO * 0.85h);
         col *= aoDarken;
     }
 
+    // HD LumaSharpen
     if (u.sharpness > 0.01) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
@@ -270,11 +269,12 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half3 nU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
         half3 avgCross = 0.25h * (nL + nR + nD + nU);
         half localEdge = abs(baseLuma - getLuma(avgCross));
-        half edgeGuard = 1.0h - smoothstep(0.20h, 0.55h, localEdge);
-        half3 detail = clamp(base.rgb - avgCross, -0.12h, 0.12h);
-        col += detail * half(u.sharpness * 1.05) * edgeGuard;
+        half edgeGuard = 1.0h - smoothstep(0.16h, 0.48h, localEdge);
+        half3 detail = clamp(base.rgb - avgCross, -0.16h, 0.16h);
+        col += detail * half(u.sharpness * 1.35) * edgeGuard;
     }
 
+    // Cinematic Bloom & Light Glow
     if (u.lightGlow > 0.01 || u.roadLight > 0.01) {
         constexpr float2 bDirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
@@ -298,24 +298,24 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 half outerL = getLuma(colorTex.sample(s, outerUV).rgb);
                 half localSpot = max(0.0h, sl - outerL);
 
-                half redTailLight = smoothstep(0.50h, 0.85h, sc.r) *
-                                    smoothstep(0.24h, 0.48h, sc.r - max(sc.g, sc.b)) *
-                                    smoothstep(0.06h, 0.22h, sc.r - outerL);
+                half redTailLight = smoothstep(0.46h, 0.80h, sc.r) *
+                                    smoothstep(0.20h, 0.44h, sc.r - max(sc.g, sc.b)) *
+                                    smoothstep(0.04h, 0.18h, sc.r - outerL);
 
-                half warmLamp = smoothstep(0.58h, 0.88h, sc.r) *
-                                smoothstep(0.36h, 0.72h, sc.g) *
-                                smoothstep(0.20h, 0.42h, sc.r - sc.b) *
-                                smoothstep(0.10h, 0.28h, localSpot);
+                half warmLamp = smoothstep(0.52h, 0.82h, sc.r) *
+                                smoothstep(0.32h, 0.65h, sc.g) *
+                                smoothstep(0.16h, 0.38h, sc.r - sc.b) *
+                                smoothstep(0.06h, 0.24h, localSpot);
 
-                half headLight = smoothstep(0.76h, 0.96h, sl) *
-                                 smoothstep(0.24h, 0.46h, localSpot);
+                half headLight = smoothstep(0.72h, 0.94h, sl) *
+                                 smoothstep(0.20h, 0.42h, localSpot);
 
                 half hudGuard = isThinHUDStroke(colorTex, s, sUV, texel, sl) ? 0.0h : 1.0h;
-                half lightWeight = max(headLight, max(redTailLight * 1.25h, warmLamp)) * hudGuard;
+                half lightWeight = max(headLight, max(redTailLight * 1.35h, warmLamp)) * hudGuard;
 
-                bloomAccum += sc * (lightWeight * ((i < 4) ? 1.15h : 0.75h));
+                bloomAccum += sc * (lightWeight * ((i < 4) ? 1.25h : 0.85h));
             }
-            col += (bloomAccum / 8.0h) * half(u.lightGlow * 0.85);
+            col += (bloomAccum / 8.0h) * half(u.lightGlow * 1.05);
         }
 
         if (u.roadLight > 0.01 && uv.y > 0.38) {
@@ -338,15 +338,15 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                 half upL = getLuma(colorTex.sample(s, upUV).rgb);
                 half localSpot = max(0.0h, ll - upL);
 
-                half redLamp   = smoothstep(0.48h, 0.82h, lc.r) * smoothstep(0.22h, 0.46h, lc.r - max(lc.g, lc.b));
-                half warmLamp  = smoothstep(0.56h, 0.86h, lc.r) * smoothstep(0.34h, 0.70h, lc.g) * smoothstep(0.18h, 0.40h, lc.r - lc.b) * smoothstep(0.08h, 0.25h, localSpot);
-                half whiteLamp = smoothstep(0.74h, 0.95h, ll) * smoothstep(0.22h, 0.44h, localSpot);
+                half redLamp   = smoothstep(0.44h, 0.78h, lc.r) * smoothstep(0.18h, 0.42h, lc.r - max(lc.g, lc.b));
+                half warmLamp  = smoothstep(0.52h, 0.82h, lc.r) * smoothstep(0.30h, 0.65h, lc.g) * smoothstep(0.14h, 0.36h, lc.r - lc.b) * smoothstep(0.05h, 0.22h, localSpot);
+                half whiteLamp = smoothstep(0.70h, 0.92h, ll) * smoothstep(0.18h, 0.40h, localSpot);
 
                 half hudGuard = isThinHUDStroke(colorTex, s, lUV, texel, ll) ? 0.0h : 1.0h;
-                half emitterMask = max(whiteLamp, max(redLamp * 1.2h, warmLamp)) * hudGuard;
+                half emitterMask = max(whiteLamp, max(redLamp * 1.3h, warmLamp)) * hudGuard;
                 poolLight += lc * emitterMask;
             }
-            col += (poolLight * 0.25h) * (rk * 0.70h * roadMask);
+            col += (poolLight * 0.25h) * (rk * 0.80h * roadMask);
         }
     }
 
@@ -366,52 +366,56 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
         half3 avgEnv = envAccum * 0.25h;
         envLuma = max(envLumaSum * 0.25h, 0.08h);
-        half3 rawTint = clamp(avgEnv / envLuma, half3(0.72h), half3(1.32h));
+        half3 rawTint = clamp(avgEnv / envLuma, half3(0.70h), half3(1.35h));
         timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
     }
 
+    // Colormod Contrast & S-Curve Richness
     if (u.colorMod1 > 0.01) {
         half k1 = half(u.colorMod1);
         half l1 = getLuma(col);
-        half pivot = mix(0.36h, 0.48h, smoothstep(0.14h, 0.65h, envLuma));
-        half3 linContrast = (col - pivot) * (1.0h + 0.22h * k1) + pivot;
+        half pivot = mix(0.34h, 0.48h, smoothstep(0.14h, 0.65h, envLuma));
+        half3 linContrast = (col - pivot) * (1.0h + 0.32h * k1) + pivot;
         half3 sCurve = col * col * (3.0h - 2.0h * col);
-        half3 contrasted = mix(col, mix(linContrast, sCurve, 0.35h), saturate(0.60h * k1));
+        half3 contrasted = mix(col, mix(linContrast, sCurve, 0.42h), saturate(0.70h * k1));
         half atmMask = smoothstep(0.10h, 0.78h, l1);
-        contrasted = saturate(contrasted) * mix(half3(1.0h), timecycTint, saturate(0.38h * k1 * atmMask));
-        col = saturate(contrasted / (1.0h + max(half3(0.0h), contrasted - 0.92h) * 0.35h));
+        contrasted = saturate(contrasted) * mix(half3(1.0h), timecycTint, saturate(0.50h * k1 * atmMask));
+        col = saturate(contrasted / (1.0h + max(half3(0.0h), contrasted - 0.90h) * 0.45h));
     }
 
+    // Vibrance & Color Pop (Mencolok namun tetap lembut)
     if (u.colorMod2 > 0.01) {
         half k2 = half(u.colorMod2);
-        half3 denseCol = pow(max(col, half3(0.0001h)), half3(1.0h + 0.08h * k2)) * (1.0h + 0.05h * k2);
-        col = mix(col, saturate(denseCol), saturate(0.60h * k2));
+        half3 denseCol = pow(max(col, half3(0.0001h)), half3(1.0h + 0.15h * k2)) * (1.0h + 0.08h * k2);
+        col = mix(col, saturate(denseCol), saturate(0.75h * k2));
         half l2 = getLuma(col);
         half chroma = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
-        half vibStrength = (1.0h - smoothstep(0.15h, 0.85h, chroma)) * (0.55h * k2);
+        half vibStrength = (1.0h - smoothstep(0.12h, 0.82h, chroma)) * (0.75h * k2);
         col = mix(half3(l2), col, 1.0h + vibStrength);
         col = saturate(col);
     }
 
+    // Tonemap ACES
     if (u.tonemap > 0.01) {
-        col = mix(col, acesFilm(col * 1.02h), half(saturate(u.tonemap)));
+        col = mix(col, acesFilm(col * 1.08h), half(saturate(u.tonemap)));
     }
 
+    // Filmic Grading Tint
     if (u.gradingIntensity > 0.01) {
         half g = half(u.gradingIntensity);
-        half3 graded = (col - 0.5h) * (1.0h + 0.12h * g) + 0.5h;
+        half3 graded = (col - 0.5h) * (1.0h + 0.18h * g) + 0.5h;
         half l = getLuma(col);
-        half3 tint = mix(half3(0.96h, 0.99h, 1.04h), half3(1.04h, 1.00h, 0.95h), smoothstep(0.25h, 0.75h, l));
-        graded *= mix(half3(1.0h), tint, saturate(0.40h * g));
-        col = mix(col, saturate(graded), saturate(g * 0.65h));
+        half3 tint = mix(half3(0.94h, 0.98h, 1.06h), half3(1.06h, 1.00h, 0.93h), smoothstep(0.25h, 0.75h, l));
+        graded *= mix(half3(1.0h), tint, saturate(0.55h * g));
+        col = mix(col, saturate(graded), saturate(g * 0.85h));
     }
 
     col = mix(half3(getLuma(col)), col, half(u.saturation));
 
     if (u.vignette > 0.01) {
         half d = half(length((uv - 0.5) * 1.4142));
-        half v = smoothstep(0.42h, 1.0h, d);
-        col *= 1.0h - half(u.vignette) * v * v * 0.50h;
+        half v = smoothstep(0.40h, 1.0h, d);
+        col *= 1.0h - half(u.vignette) * v * v * 0.60h;
     }
 
     col += half((noise - 0.5) / 255.0);
