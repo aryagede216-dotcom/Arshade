@@ -8,21 +8,21 @@
 
 // Kontrol SSAO_Mod
 static bool  g_shaderEnabled    = false;
-static float g_mxaoIntensity    = 1.35f;
+static float g_mxaoIntensity    = 1.25f;
 static float g_mxaoRadius       = 1.15f;
-static float g_bloomIntensity   = 0.60f;
-static float g_sharpen          = 0.45f;
-static float g_contrast         = 1.08f;
-static float g_saturation       = 1.08f;
-static float g_technicolor      = 0.45f;
+static float g_bloomIntensity   = 0.35f;
+static float g_sharpen          = 0.25f;
+static float g_contrast         = 1.04f;
+static float g_saturation       = 1.05f;
+static float g_technicolor      = 0.30f;
 
 // Kontrol AML Graphics & Color Preset
 static bool  g_amlEnabled       = false;
-static float g_amlVibrance      = 0.60f;
-static float g_amlBloom         = 0.45f;
-static float g_amlContrast      = 1.12f;
-static float g_amlSharpen       = 0.40f;
-static float g_amlWarmth        = 0.35f;
+static float g_amlVibrance      = 0.45f;
+static float g_amlBloom         = 0.30f;
+static float g_amlContrast      = 1.06f;
+static float g_amlSharpen       = 0.22f;
+static float g_amlWarmth        = 0.25f;
 static int   g_presetMode       = 0; // 0: ARShade HD, 1: SkyGfx PS2, 2: SA_DirectX
 
 // Area pengecualian jendela menu ImGui
@@ -140,7 +140,6 @@ inline bool isInImGuiRect(float2 uv, constant Uniforms& u) {
             uv.y >= u.ovY && uv.y <= (u.ovY + u.ovH));
 }
 
-// Pola spiral 12-titik untuk MXAO & Bloom bebas noise
 constant float2 kSpiral12[12] = {
     float2( 0.28,  0.00), float2(-0.28,  0.00),
     float2( 0.00,  0.28), float2( 0.00, -0.28),
@@ -150,7 +149,7 @@ constant float2 kSpiral12[12] = {
     float2(-0.24,  0.92), float2( 0.24, -0.92)
 };
 
-// Half-Resolution Pass: 12-Tap Smooth MXAO (R) + Wide Radiosity Bloom (GBA)
+// Half-Resolution Pass: 12-Tap Smooth MXAO (R) + True High-Threshold Bloom (GBA)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -165,7 +164,6 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     half centerLuma = getLuma(centerCol);
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
 
-    // Rotasi sampel per-piksel menggunakan Interleaved Gradient Noise agar bayangan halus tanpa bintik
     float angle = ign(in.position.xy) * 6.2831853f;
     float sA = sin(angle);
     float cA = cos(angle);
@@ -173,7 +171,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     // --- 1. 12-Tap Smooth MXAO ---
     half ao = 1.0h;
     if (u.ssaoEnabled > 0.5f && u.mxaoIntensity > 0.01f && uv.y > 0.02) {
-        float rad = max(1.5, u.mxaoRadius * 14.5 * (u.resY / 1080.0));
+        float rad = max(1.5, u.mxaoRadius * 14.0 * (u.resY / 1080.0));
         half occ = 0.0h;
         for (int i = 0; i < 12; i++) {
             float2 k = kSpiral12[i];
@@ -181,24 +179,25 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
             float2 sUV = clamp(uv + rotDir * texel * rad, float2(0.002), float2(0.998));
             half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
             half diff = sLuma - centerLuma;
-            if (diff > 0.007h && diff < 0.46h) {
+            if (diff > 0.008h && diff < 0.45h) {
                 half weight = (i < 4) ? 1.20h : ((i < 8) ? 0.95h : 0.75h);
-                occ += smoothstep(0.007h, 0.21h, diff) * weight;
+                occ += smoothstep(0.008h, 0.22h, diff) * weight;
             }
         }
-        ao = 1.0h - saturate((occ / 11.5h) * half(u.mxaoIntensity * 1.15f));
+        ao = 1.0h - saturate((occ / 11.5h) * half(u.mxaoIntensity * 1.10f));
     }
 
-    // --- 2. HDR Soft-Knee & Radiosity Bloom ---
+    // --- 2. True High-Threshold Bloom (Anti-Silau: hanya cahaya sangat terang yang berpendar) ---
     half3 bloomSum = half3(0.0h);
     bool doSSAO = (u.ssaoEnabled > 0.5f && u.bloomIntensity > 0.01f);
     bool doAML  = (u.amlEnabled > 0.5f && u.amlBloom > 0.01f);
 
     if (doSSAO || doAML) {
         int mode = int(u.presetMode + 0.5f);
-        float radiusMult = (mode == 1) ? 9.0 : (doAML ? 7.8 : 6.5);
+        float radiusMult = (mode == 1) ? 7.5 : 6.2;
         float bloomRad = radiusMult * (u.resY / 1080.0);
-        half kneeStart = (mode == 1) ? 0.40h : (doAML ? 0.46h : 0.52h);
+        // Ambang batas dinaikkan ke 0.76 - 0.98 agar bukit, aspal, & bangunan tidak menyilaukan
+        half kneeStart = (mode == 1) ? 0.70h : 0.76h;
 
         for (int i = 0; i < 12; i++) {
             float2 k = kSpiral12[i];
@@ -206,8 +205,9 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
             float2 bUV = clamp(uv + rotDir * texel * bloomRad, float2(0.002), float2(0.998));
             half3 bCol = colorTex.sample(s, bUV).rgb;
             half bLum = getLuma(bCol);
-            half knee = smoothstep(kneeStart, 0.92h, bLum);
-            bloomSum += bCol * knee;
+            half knee = smoothstep(kneeStart, 0.98h, bLum);
+            // Kuadratkan knee agar transisi pendaran lembut dan tidak membuat kabut putih
+            bloomSum += bCol * (knee * knee);
         }
         bloomSum *= (1.0h / 12.0h);
     }
@@ -215,7 +215,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(ao, bloomSum.r, bloomSum.g, bloomSum.b);
 }
 
-// Full-Resolution Composite Pass: Directional Edge AA + FidelityFX RCAS + MXAO + SkyGfx PS2 / SA_DirectX
+// Full-Resolution Composite Pass: Smooth AA + Balanced RCAS + Anti-Glare Tone Mapping
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -228,7 +228,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
     half3 col = base.rgb;
 
-    // Sample 8 tetangga sekitar (4 kardinal + 4 diagonal) untuk AA halus & RCAS HD
     half3 nL  = colorTex.sample(s, uv + float2(-texel.x,  0.0)).rgb;
     half3 nR  = colorTex.sample(s, uv + float2( texel.x,  0.0)).rgb;
     half3 nD  = colorTex.sample(s, uv + float2( 0.0, -texel.y)).rgb;
@@ -252,7 +251,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half lMax = max(lC, max(max(max(lL, lR), max(lD, lU)), max(max(lNW, lNE), max(lSW, lSE))));
     half edgeContrast = lMax - lMin;
 
-    // 1. Directional Subpixel Anti-Aliasing (Menghaluskan tepi bergerigi poligon & kabel)
+    // 1. Directional Subpixel Anti-Aliasing
     if (edgeContrast > 0.12h) {
         half edgeH = abs((lNW + lNE) - (lSW + lSE)) + 2.0h * abs(lU - lD);
         half edgeV = abs((lNW + lSW) - (lNE + lSE)) + 2.0h * abs(lL - lR);
@@ -264,34 +263,36 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half3 tent = (2.0h * (nL + nR + nD + nU) + (nNW + nNE + nSW + nSE)) * (1.0h / 12.0h);
         half3 aaTarget = mix(0.5h * (subA + subB), tent, 0.35h);
 
-        half aaStrength = smoothstep(0.12h, 0.48h, edgeContrast) * 0.46h;
+        half aaStrength = smoothstep(0.12h, 0.48h, edgeContrast) * 0.45h;
         col = mix(col, aaTarget, aaStrength);
     }
 
-    // 2. FidelityFX RCAS (Robust Contrast-Adaptive Sharpening untuk detail HD)
-    float totalSharpen = 0.0f;
-    if (u.ssaoEnabled > 0.5f) totalSharpen += u.sharpen;
-    if (u.amlEnabled > 0.5f)  totalSharpen += u.amlSharpen;
+    // 2. Balanced RCAS Sharpening (Gunakan nilai tertinggi antara SSAO/AML agar tidak menumpuk kasar)
+    float sharpSSAO = (u.ssaoEnabled > 0.5f) ? u.sharpen : 0.0f;
+    float sharpAML  = (u.amlEnabled > 0.5f)  ? u.amlSharpen : 0.0f;
+    float activeSharpen = max(sharpSSAO, sharpAML);
 
-    if (totalSharpen > 0.01f) {
+    if (activeSharpen > 0.01f) {
         half rcasMin = min(lC, min(min(lL, lR), min(lD, lU)));
         half rcasMax = max(lC, max(max(lL, lR), max(lD, lU)));
         half peak = max(0.001h, rcasMax);
         half amp = saturate(min(rcasMin, 1.0h - rcasMax) / peak);
         amp = sqrt(amp);
 
-        half weight = -amp * clamp(half(totalSharpen) * 0.24h, 0.0h, 0.45h);
+        // Redam sharpening pada area sangat terang agar tidak muncul bintik putih
+        half brightDamp = 1.0h - smoothstep(0.65h, 0.95h, lC);
+        half weight = -amp * clamp(half(activeSharpen) * 0.16h * brightDamp, 0.0h, 0.24h);
         half3 rcasSum = nL + nR + nD + nU;
         col = saturate((col + rcasSum * weight) / (1.0h + 4.0h * weight));
     }
 
-    // 3. Bilateral-Weighted MXAO & Wide Radiosity Bloom
+    // 3. Denoised MXAO & Anti-Glare Bloom (Tidak ditumpuk ganda)
     bool hasAO = (u.ssaoEnabled > 0.5f && u.mxaoIntensity > 0.01f);
-    float totalBloom = 0.0f;
-    if (u.ssaoEnabled > 0.5f) totalBloom += u.bloomIntensity * 0.65f;
-    if (u.amlEnabled > 0.5f)  totalBloom += u.amlBloom * 0.72f;
+    float bloomSSAO = (u.ssaoEnabled > 0.5f) ? u.bloomIntensity : 0.0f;
+    float bloomAML  = (u.amlEnabled > 0.5f)  ? u.amlBloom : 0.0f;
+    float activeBloom = max(bloomSSAO, bloomAML);
 
-    if (hasAO || totalBloom > 0.01f) {
+    if (hasAO || activeBloom > 0.01f) {
         float2 halfTexel = texel * 1.5;
         half4 aux0 = aoTex.sample(s, uv + float2(-halfTexel.x, -halfTexel.y));
         half4 aux1 = aoTex.sample(s, uv + float2( halfTexel.x, -halfTexel.y));
@@ -305,38 +306,39 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
             col *= finalAO;
         }
 
-        if (totalBloom > 0.01f) {
+        if (activeBloom > 0.01f) {
             half3 glow = auxSmooth.gba;
             int mode = int(u.presetMode + 0.5f);
-            // SkyGfx PS2 memakai warm amber radiosity glow
             if (mode == 1) {
-                glow *= half3(1.12h, 1.01h, 0.86h);
+                glow *= half3(1.08h, 1.00h, 0.88h);
             }
-            col += glow * half(totalBloom) * (1.0h - col * 0.30h);
+            // Soft screen blend yang meredam glow pada piksel yang sudah terang (anti-silau)
+            half3 headroom = saturate(1.0h - col);
+            col += glow * half(activeBloom * 0.42f) * (headroom * headroom);
         }
     }
 
-    // 4. SSAO Mode: Technicolor 2 & ENB Color Grading
+    // 4. SSAO Mode: Technicolor 2 & Color Grading (Terkendali agar tidak double-contrast)
     if (u.ssaoEnabled > 0.5f) {
         if (u.technicolor > 0.01f) {
-            half3 rMat = half3(1.05h, -0.04h, -0.02h);
-            half3 gMat = half3(-0.03h, 1.06h, -0.03h);
-            half3 bMat = half3(-0.02h, -0.04h, 1.08h);
+            half3 rMat = half3(1.03h, -0.02h, -0.01h);
+            half3 gMat = half3(-0.02h, 1.04h, -0.02h);
+            half3 bMat = half3(-0.01h, -0.02h, 1.05h);
             half3 techCol = half3(dot(col, rMat), dot(col, gMat), dot(col, bMat));
-            techCol = techCol - (half3(1.0h) - techCol) * techCol * 0.14h;
-            col = mix(col, saturate(techCol), half(u.technicolor * 0.55f));
+            col = mix(col, saturate(techCol), half(u.technicolor * 0.40f));
         }
 
         half lum = getLuma(col);
         half maxC = max(col.r, max(col.g, col.b));
         half minC = min(col.r, min(col.g, col.b));
         half curSat = maxC - minC;
-        half dynSat = half(u.saturation) + (1.0h - curSat) * (half(u.saturation) - 1.0h) * 0.35h;
+        half dynSat = half(u.saturation) + (1.0h - curSat) * (half(u.saturation) - 1.0h) * 0.30h;
         col = mix(half3(lum), col, max(0.0h, dynSat));
 
-        col = (col - 0.5h) * half(u.contrast) + 0.5h;
+        // Jika AML juga aktif, kurangi bobot kontras SSAO agar tidak terjadi penumpukan kontras
+        float ssaoCon = (u.amlEnabled > 0.5f) ? mix(1.0f, u.contrast, 0.45f) : u.contrast;
+        col = (col - 0.5h) * half(ssaoCon) + 0.5h;
         col = saturate(col);
-        col = mix(col, col * col * (3.0h - 2.0h * col), 0.16h);
     }
 
     // 5. AML Mode & Preset Karakter Warna (ARShade HD / SkyGfx PS2 / SA_DirectX)
@@ -350,42 +352,52 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
         int mode = int(u.presetMode + 0.5f);
         half warm = half(u.amlWarmth);
-        half sunMask = smoothstep(0.18h, 0.85h, lumAml);
+        // Batasi warmth hanya di area midtone agar highlight matahari/senja tidak meledak kuning-putih
+        half midMask = smoothstep(0.15h, 0.55h, lumAml) * (1.0h - smoothstep(0.65h, 0.95h, lumAml));
 
         if (mode == 1) {
-            // --- PRESET SKYGFX PS2: Hangat keemasan klasik PS2 & bayangan violet-teal halus ---
-            half3 shadowLift = half3(0.016h, 0.012h, 0.028h) * (1.0h - sunMask);
-            col = col * half3(1.06h + warm * 0.14h * sunMask,
-                              1.01h + warm * 0.04h * sunMask,
-                              0.91h - warm * 0.06h * sunMask) + shadowLift;
+            // --- PRESET SKYGFX PS2: Hangat keemasan lembut khas PS2 tanpa silau ---
+            half3 shadowTint = half3(0.012h, 0.010h, 0.022h) * (1.0h - smoothstep(0.0h, 0.5h, lumAml));
+            col = col * half3(1.04h + warm * 0.10h * midMask,
+                              1.00h + warm * 0.03h * midMask,
+                              0.93h - warm * 0.05h * midMask) + shadowTint;
             col = (col - 0.5h) * half(u.amlContrast) + 0.5h;
             col = saturate(col);
-            // Soft PS2 Dual-Pass Gamma Curve
-            col = pow(col, half3(0.95h, 0.97h, 1.02h));
+            col = pow(col, half3(0.98h, 0.99h, 1.02h));
         } else if (mode == 2) {
-            // --- PRESET SA_DIRECTX: Siang hari cerah HD, langit biru sejuk, & kontras ENB tajam ---
-            col *= 1.05h;
-            half skyWeight = smoothstep(0.35h, 0.92h, col.b - col.r * 0.45h);
-            col = col * half3(0.97h + warm * 0.08h * sunMask,
-                              1.00h + warm * 0.03h * sunMask,
-                              1.05h + 0.06h * skyWeight);
+            // --- PRESET SA_DIRECTX: Jernih, Natural PC ENB, Langit Biru Bersih, Anti-Silau ---
+            half skyBlueMask = smoothstep(0.05h, 0.35h, col.b - max(col.r, col.g));
+            col = col * half3(0.98h + warm * 0.05h * midMask,
+                              1.00h + warm * 0.02h * midMask,
+                              1.03h + 0.05h * skyBlueMask);
             col = (col - 0.5h) * half(u.amlContrast) + 0.5h;
             col = saturate(col);
-            half3 acesDX = (col * (2.51h * col + 0.03h)) / (col * (2.43h * col + 0.59h) + 0.14h);
-            col = mix(col, acesDX, 0.28h);
+            // Filmic Highlight Roll-Off khusus SA_DirectX agar langit & bukit siang hari tetap bertekstur
+            half curLum = getLuma(col);
+            if (curLum > 0.62h) {
+                half excess = curLum - 0.62h;
+                half scale = (0.62h + excess / (1.0h + excess * 1.35h)) / max(curLum, 0.001h);
+                col *= scale;
+            }
         } else {
-            // --- PRESET ARSHADE ULTRA HD: Warna seimbang & natural ---
-            col.r *= (1.0h + warm * 0.14h * sunMask);
-            col.g *= (1.0h + warm * 0.04h * sunMask);
-            col.b *= (1.0h - warm * 0.04h * sunMask + warm * 0.03h * (1.0h - sunMask));
+            // --- PRESET ARSHADE ULTRA HD: Seimbang & Natural ---
+            col.r *= (1.0h + warm * 0.10h * midMask);
+            col.g *= (1.0h + warm * 0.03h * midMask);
+            col.b *= (1.0h - warm * 0.03h * midMask + warm * 0.02h * (1.0h - midMask));
             col = (col - 0.5h) * half(u.amlContrast) + 0.5h;
             col = saturate(col);
-            half3 aces = (col * (2.51h * col + 0.03h)) / (col * (2.43h * col + 0.59h) + 0.14h);
-            col = mix(col, aces, 0.22h);
         }
     }
 
-    // 6. Micro-Debanding Dither (Menghilangkan garis gradasi 8-bit pada langit GTA SA)
+    // 6. Global Anti-Glare Highlight Compression (Mencegah silau berlebih pada waktu siang & senja)
+    half finalLum = getLuma(col);
+    if (finalLum > 0.68h) {
+        half over = finalLum - 0.68h;
+        half compressedLum = 0.68h + (over / (1.0h + over * 1.15h));
+        col *= (compressedLum / max(finalLum, 0.001h));
+    }
+
+    // 7. Micro-Debanding Dither
     half dither = half((ign(in.position.xy) - 0.5f) * (1.0f / 255.0f));
     col = saturate(col + dither);
 
@@ -504,7 +516,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 }
 
 extern "C" {
-    // Ekspor fungsi SSAO
     __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)   { g_shaderEnabled = enabled; }
     __attribute__((visibility("default"))) void SetMXAOIntensity(float v)    { g_mxaoIntensity = v; }
     __attribute__((visibility("default"))) void SetMXAORadius(float v)       { g_mxaoRadius = v; }
@@ -517,7 +528,6 @@ extern "C" {
         g_ovActive = a; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
     }
 
-    // Ekspor fungsi AML Graphics & Color Preset
     __attribute__((visibility("default"))) void SetAMLEnabled(bool enabled)    { g_amlEnabled = enabled; }
     __attribute__((visibility("default"))) void SetAMLVibrance(float v)      { g_amlVibrance = v; }
     __attribute__((visibility("default"))) void SetAMLBloom(float v)         { g_amlBloom = v; }
