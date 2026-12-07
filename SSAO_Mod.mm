@@ -232,27 +232,9 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float noise = ignNoise(in.position.xy);
 
     if (useAO) {
-        float2 aoTexel = float2(1.0 / max(float(aoTex.get_width()), 1.0),
-                                1.0 / max(float(aoTex.get_height()), 1.0));
-        constexpr float2 oAO[8] = {
-            float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
-            float2( 0.8,  0.8), float2(-0.8,  0.8), float2(0.8, -0.8), float2(-0.8, -0.8)
-        };
-        half aoCenter = isfinite(aoC.r) ? aoC.r : 0.0h;
-        half guideCenter = isfinite(aoC.g) ? aoC.g : baseLuma;
-        half ao = aoCenter * 3.0h;
-        half wsum = 3.0h;
-        for (int i = 0; i < 8; i++) {
-            half4 a = aoTex.sample(s, clamp(uv + oAO[i] * aoTexel, float2(0.002), float2(0.998)));
-            if (!isfinite(a.r) || !isfinite(a.g)) continue;
-            half guideDiff = max(0.0h, abs(a.g - guideCenter) - 0.01h);
-            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + guideDiff * 60.0h));
-            ao += a.r * w;
-            wsum += w;
-        }
-        half aoAmt = saturate(ao / max(wsum, 0.001h));
-        col *= (1.0h - aoAmt * 0.68h);
-        col *= mix(half3(1.0h), half3(0.90h, 0.95h, 1.00h), aoAmt);
+        half aoAmt = isfinite(aoC.r) ? aoC.r : 0.0h;
+        col *= (1.0h - aoAmt * 0.70h);
+        col *= mix(half3(1.0h), half3(0.92h, 0.96h, 1.00h), aoAmt);
     }
 
     if (u.sharpness > 0.01) {
@@ -268,32 +250,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     }
 
     if (u.colorMod > 0.01) {
-        constexpr float2 envUVs[6] = {
-            float2(0.35, 0.22), float2(0.65, 0.22), float2(0.45, 0.34),
-            float2(0.55, 0.34), float2(0.32, 0.42), float2(0.68, 0.42)
-        };
-        half3 envAccum = half3(0.0h);
-        half envW = 0.0h;
-        for (int i = 0; i < 6; i++) {
-            half3 sc = colorTex.sample(s, envUVs[i]).rgb;
-            half w = 1.0h - smoothstep(0.90h, 0.98h, getLuma(sc));
-            envAccum += sc * w;
-            envW += w;
-        }
-        half3 avgEnv = envAccum / max(envW, 0.001h);
-        half envLuma = max(getLuma(avgEnv), 0.08h);
-        half3 rawTint = clamp(avgEnv / envLuma, half3(0.70h), half3(1.35h));
-        half3 timecycTint = rawTint / max(getLuma(rawTint), 0.25h);
-
         half k = half(u.colorMod);
-        half l1 = getLuma(col);
-        half pivot = mix(0.34h, 0.48h, smoothstep(0.14h, 0.65h, envLuma));
-        half3 linContrast = (col - pivot) * (1.0h + 0.32h * k) + pivot;
-        half3 sCurve = col * col * (3.0h - 2.0h * col);
-        half3 contrasted = mix(col, mix(linContrast, sCurve, 0.42h), saturate(0.70h * k));
-        half atmMask = smoothstep(0.10h, 0.78h, l1);
-        contrasted = saturate(contrasted) * mix(half3(1.0h), timecycTint, saturate(0.48h * k * atmMask));
-        col = saturate(contrasted / (1.0h + max(half3(0.0h), contrasted - 0.90h) * 0.42h));
+        half pivot = 0.42h;
+        half3 linContrast = (col - pivot) * (1.0h + 0.30h * k) + pivot;
+        col = saturate(mix(col, linContrast, saturate(0.60h * k)));
     }
 
     if (u.tonemap > 0.01) {
@@ -390,7 +350,6 @@ fragment half4 fs_ao_pass3d(VertexOut in [[stage_in]],
     if (!isfinite(rawD0)) return half4(0.0h, 1.0h, 0.0h, 1.0h);
 
     float normD0 = rawToNormDepth(rawD0, u.depthReversed);
-    // Abaikan piksel langit / background terjauh secara ketat agar tidak ada bayangan melayang
     if (normD0 >= 0.9985 || normD0 <= 0.00001) return half4(0.0h, 1.0h, 0.0h, 1.0h);
 
     float nearZ   = max(u.depthNear, 0.05);
@@ -543,7 +502,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     os_unfair_lock_lock(&g_depthLock);
     CFTypeRef   localDepthRef = g_pendDepthRef;
     float       depthRev      = g_pendDepthReversed;
-    const char* issue         = g_depthIssue;
     g_pendDepthRef = NULL;
     g_pendArea     = 0;
     g_depthIssue   = NULL;
