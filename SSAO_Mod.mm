@@ -6,32 +6,29 @@
 #include <dlfcn.h>
 #include <stdio.h>
 
-// Master & Modul Shaders (Terpadu, bebas duplikasi)
-static bool  g_masterEnabled      = false;
-
-// 1. Contact Shadows (PC MXAO) & Optional Outline
+// Master Toggle 1: MXAO & Filmic Color
+static bool  g_mxaoMasterEnabled  = false;
 static bool  g_mxaoEnabled        = true;
-static float g_mxaoIntensity      = 0.95f;
-static float g_mxaoRadius         = 1.05f;
-static bool  g_outlineEnabled     = false; // Default OFF agar tampilan bersih/natural
-static float g_outlineIntensity   = 0.55f;
-static float g_outlineThickness   = 1.00f;
+static float g_mxaoIntensity      = 1.15f;
+static float g_mxaoRadius         = 0.85f;
+static float g_roadClean          = 0.90f; // Pelindung agar jalanan tetap bersih dari noda AO
 
-// 2. Unified Filmic Color, Bloom & Sharpen
-static float g_bloomIntensity     = 0.24f;
+static bool  g_outlineEnabled     = false;
+static float g_outlineIntensity   = 0.45f;
+
+// Master Toggle 2: Dedicated HDR Bloom
+static bool  g_bloomEnabled       = false;
+static float g_bloomIntensity     = 0.42f;
+static float g_bloomThreshold     = 0.68f;
+static float g_bloomRadius        = 1.15f;
+static float g_bloomWarmth        = 0.35f;
+
+// Color & Detail Grading
 static float g_sharpen            = 0.18f;
 static float g_contrast           = 1.03f;
-static float g_vibrance           = 0.32f;
-static float g_warmth             = 0.18f;
-static int   g_presetMode         = 0; // 0: ARShade HD (Adem), 1: SkyGfx PS2 (Warm), 2: SA_DirectX (Clear)
-
-// 3. Headlight & Road Specular Shaders
-static bool  g_headlightEnabled   = false;
-static float g_headlightBeam      = 0.75f;
-static float g_headlightSpread    = 0.65f;
-static float g_headlightSpecular  = 0.55f;
-static float g_headlightCorona    = 0.60f;
-static int   g_headlightColorMode = 0; // 0: Xenon HID (6000K), 1: Halogen (3500K), 2: Golden (2800K)
+static float g_vibrance           = 0.30f;
+static float g_warmth             = 0.22f;
+static int   g_presetMode         = 0; // 0: ARShade Photo Match, 1: SkyGfx PS2, 2: SA_DirectX
 
 // Area pengecualian jendela menu ImGui
 static bool  g_ovActive           = false;
@@ -40,19 +37,24 @@ static float g_ovY                = 0.0f;
 static float g_ovW                = 0.0f;
 static float g_ovH                = 0.0f;
 
-static char  g_amlDebugBuf[128]   = "Metal Shaders Lite: SIAP";
+static char  g_amlDebugBuf[128]   = "Metal MXAO + Bloom: SIAP";
 
-// 28 float = 112 byte (aligned 16-byte untuk Metal buffer)
+// 24 float = 96 byte (aligned 16-byte untuk Metal buffer)
 struct ShaderUniforms {
-    float masterEnabled;
+    float mxaoMasterEnabled;
     float mxaoEnabled;
     float mxaoIntensity;
     float mxaoRadius;
 
+    float roadClean;
     float outlineEnabled;
     float outlineIntensity;
-    float outlineThickness;
+    float bloomEnabled;
+
     float bloomIntensity;
+    float bloomThreshold;
+    float bloomRadius;
+    float bloomWarmth;
 
     float sharpen;
     float contrast;
@@ -60,24 +62,14 @@ struct ShaderUniforms {
     float warmth;
 
     float presetMode;
-    float headlightEnabled;
-    float headlightBeam;
-    float headlightSpread;
-
-    float headlightSpecular;
-    float headlightCorona;
-    float headlightColorMode;
     float resX;
-
     float resY;
     float ovActive;
+
     float ovX;
     float ovY;
-
     float ovW;
     float ovH;
-    float _pad0;
-    float _pad1;
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
@@ -95,15 +87,20 @@ static const char kMetalShaderCStr[] = R"METAL(
 using namespace metal;
 
 struct Uniforms {
-    float masterEnabled;
+    float mxaoMasterEnabled;
     float mxaoEnabled;
     float mxaoIntensity;
     float mxaoRadius;
 
+    float roadClean;
     float outlineEnabled;
     float outlineIntensity;
-    float outlineThickness;
+    float bloomEnabled;
+
     float bloomIntensity;
+    float bloomThreshold;
+    float bloomRadius;
+    float bloomWarmth;
 
     float sharpen;
     float contrast;
@@ -111,24 +108,14 @@ struct Uniforms {
     float warmth;
 
     float presetMode;
-    float headlightEnabled;
-    float headlightBeam;
-    float headlightSpread;
-
-    float headlightSpecular;
-    float headlightCorona;
-    float headlightColorMode;
     float resX;
-
     float resY;
     float ovActive;
+
     float ovX;
     float ovY;
-
     float ovW;
     float ovH;
-    float _pad0;
-    float _pad1;
 };
 
 struct VertexOut {
@@ -165,15 +152,6 @@ inline bool isInImGuiRect(float2 uv, constant Uniforms& u) {
             uv.y >= u.ovY && uv.y <= (u.ovY + u.ovH));
 }
 
-inline half3 getHeadlightTint(int hlMode) {
-    if (hlMode == 1) {
-        return half3(1.06h, 1.00h, 0.88h); // Halogen (3500K Hangat)
-    } else if (hlMode == 2) {
-        return half3(1.12h, 1.01h, 0.76h); // Golden Foglight (2800K)
-    }
-    return half3(0.95h, 1.00h, 1.10h);     // Xenon HID (6000K Putih-Biru)
-}
-
 constant float2 kPairDirs[6] = {
     float2( 1.000,  0.000),
     float2( 0.500,  0.866),
@@ -184,11 +162,11 @@ constant float2 kPairDirs[6] = {
 };
 
 constant float kPairRings[6] = {
-    0.34, 0.48, 0.62, 0.76, 0.90, 1.04
+    0.25, 0.38, 0.52, 0.68, 0.84, 1.00
 };
 
-// Half-Resolution Pass (Unified 6-Pair Loop):
-// R = Contact MXAO | GBA = Packed HDR Bloom & Headlight Scatter (* 0.5)
+// Half-Resolution Pass:
+// R = Tight Contact MXAO (Anti-Road-Stain) | GBA = Soft HDR Bloom Scatter (* 0.5)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -206,107 +184,95 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     half3 cR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
     half3 cD = colorTex.sample(s, uv + float2(0.0, -texel.y)).rgb;
     half3 cU = colorTex.sample(s, uv + float2(0.0,  texel.y)).rgb;
-    half z0 = getDepthProxy((c0 * 2.0h + cL + cR + cD + cU) * (1.0h / 6.0h));
+
+    half3 smoothCenter = (c0 * 2.0h + cL + cR + cD + cU) * (1.0h / 6.0h);
+    half z0 = getDepthProxy(smoothCenter);
+
+    // Deteksi apakah piksel adalah permukaan aspal/jalanan datar di bagian bawah layar
+    half sat0 = max(c0.r, max(c0.g, c0.b)) - min(c0.r, min(c0.g, c0.b));
+    half localVar = abs(getLuma(cL) - getLuma(cR)) + abs(getLuma(cD) - getLuma(cU));
+    half isLowerScreen = smoothstep(0.48h, 0.66h, half(uv.y));
+    half isFlatAsphalt = isLowerScreen * (1.0h - smoothstep(0.08h, 0.22h, sat0)) * (1.0h - smoothstep(0.05h, 0.16h, localVar));
+    half roadMask = 1.0h - (isFlatAsphalt * clamp(half(u.roadClean), 0.0h, 1.0h));
 
     float angle = ign(in.position.xy) * 6.2831853f;
     float sA = sin(angle);
     float cA = cos(angle);
 
-    bool doAO      = (u.masterEnabled > 0.5f && u.mxaoEnabled > 0.5f && u.mxaoIntensity > 0.01f && uv.y > 0.04);
-    bool doBloom   = (u.masterEnabled > 0.5f && u.bloomIntensity > 0.01f);
-    bool doHL      = (u.headlightEnabled > 0.5f);
-    bool doScatter = (doBloom || doHL);
+    bool doAO    = (u.mxaoMasterEnabled > 0.5f && u.mxaoEnabled > 0.5f && u.mxaoIntensity > 0.01f && uv.y > 0.04 && roadMask > 0.02h);
+    bool doBloom = (u.bloomEnabled > 0.5f && u.bloomIntensity > 0.01f);
 
-    half occSum = 0.0h;
-    half weightSum = 0.0h;
-    half3 lightScatter = half3(0.0h);
+    // --- 1. Tight Contact-Only MXAO (Karakter & Sudut Bangunan, Bebas Noda Jalan) ---
+    half ao = 1.0h;
+    if (doAO) {
+        // Radius rapat (maks ~6.5px di 1080p) agar menempel pada lipatan & tepi objek
+        float aoRad = max(1.5, u.mxaoRadius * 6.8 * (u.resY / 1080.0));
+        half occSum = 0.0h;
+        half weightSum = 0.0h;
 
-    if (doAO || doScatter) {
-        int mode = int(u.presetMode + 0.5f);
-        float baseRad = max(2.0, u.mxaoRadius * 11.0 * (u.resY / 1080.0));
-        float bloomScale = (mode == 1) ? 1.15 : 1.00;
-        if (doHL) bloomScale = max(bloomScale, 1.05 + u.headlightSpread * 0.45);
-
-        half kneeStart = doHL ? 0.68h : 0.74h;
-        float roadMask = smoothstep(0.45, 0.82, uv.y);
-        float beamDrop = doHL ? (u.headlightSpread * 12.0 * (u.resY / 1080.0) * roadMask) : 0.0;
-        half3 hlTint = getHeadlightTint(int(u.headlightColorMode + 0.5f));
-
-        // Satu loop terpadu untuk AO & Bloom/Headlight (hemat bandwidth GPU)
         for (int i = 0; i < 6; i++) {
             float2 dir = kPairDirs[i];
             float2 rotDir = float2(dir.x * cA - dir.y * sA, dir.x * sA + dir.y * cA);
-            float2 offset = rotDir * texel * (baseRad * kPairRings[i]);
+            float2 offset = rotDir * texel * (aoRad * kPairRings[i]);
 
-            float2 uv1 = clamp(uv + offset, float2(0.002), float2(0.998));
-            float2 uv2 = clamp(uv - offset, float2(0.002), float2(0.998));
+            half3 s1 = colorTex.sample(s, clamp(uv + offset, float2(0.002), float2(0.998))).rgb;
+            half3 s2 = colorTex.sample(s, clamp(uv - offset, float2(0.002), float2(0.998))).rgb;
 
-            half3 s1 = colorTex.sample(s, uv1).rgb;
-            half3 s2 = colorTex.sample(s, uv2).rgb;
+            half dz1 = getDepthProxy(s1) - z0;
+            half dz2 = getDepthProxy(s2) - z0;
 
-            if (doAO) {
-                half dz1 = getDepthProxy(s1) - z0;
-                half dz2 = getDepthProxy(s2) - z0;
-                half valid1 = 1.0h - smoothstep(0.16h, 0.32h, abs(dz1));
-                half valid2 = 1.0h - smoothstep(0.16h, 0.32h, abs(dz2));
+            // Tolak lompatan kedalaman terlalu jauh agar objek latar tidak mengotori jalan di depannya
+            half valid1 = 1.0h - smoothstep(0.14h, 0.26h, abs(dz1));
+            half valid2 = 1.0h - smoothstep(0.14h, 0.26h, abs(dz2));
 
-                half netRise = max(0.0h, (dz1 * valid1) + (dz2 * valid2));
-                half cavityBoost = max(0.0h, min(dz1 * valid1, dz2 * valid2)) * 1.35h;
-                half horizonOcc = smoothstep(0.028h, 0.24h, netRise + cavityBoost);
+            half vDz1 = dz1 * valid1;
+            half vDz2 = dz2 * valid2;
 
-                half falloff = half(1.15f - kPairRings[i] * 0.55f);
-                occSum += horizonOcc * falloff;
-                weightSum += falloff;
-            }
+            // Tolak gradien linear datar (cahaya matahari di aspal: vDz1 ≈ -vDz2)
+            half netRise = max(0.0h, vDz1 + vDz2);
+            half pocketConcavity = max(0.0h, min(vDz1, vDz2)) * 1.65h;
+            half horizonOcc = smoothstep(0.035h, 0.22h, netRise + pocketConcavity);
 
-            if (doScatter) {
-                half3 b1 = s1;
-                half3 b2 = s2;
-                if (doHL && beamDrop > 0.1) {
-                    float2 shift = float2(0.0, -texel.y * beamDrop * kPairRings[i]);
-                    b1 = colorTex.sample(s, clamp(uv + offset * bloomScale + shift, float2(0.002), float2(0.998))).rgb;
-                    b2 = colorTex.sample(s, clamp(uv - offset * bloomScale + shift, float2(0.002), float2(0.998))).rgb;
-                }
-
-                half l1 = getLuma(b1);
-                half l2 = getLuma(b2);
-                half k1 = smoothstep(kneeStart, 0.98h, l1);
-                half k2 = smoothstep(kneeStart, 0.98h, l2);
-
-                half3 g1 = b1 * (k1 * k1);
-                half3 g2 = b2 * (k2 * k2);
-
-                if (doHL) {
-                    // Hanya warnai titik lampu terang (bukan langit siang atau lampu rem merah)
-                    half isSky1 = smoothstep(0.12h, 0.32h, b1.b - max(b1.r, b1.g)) * smoothstep(0.55h, 0.85h, l1);
-                    half isSky2 = smoothstep(0.12h, 0.32h, b2.b - max(b2.r, b2.g)) * smoothstep(0.55h, 0.85h, l2);
-                    half isRed1 = smoothstep(0.14h, 0.36h, b1.r - max(b1.g, b1.b));
-                    half isRed2 = smoothstep(0.14h, 0.36h, b2.r - max(b2.g, b2.b));
-
-                    half3 t1 = mix(hlTint, half3(1.10h, 0.88h, 0.86h), isRed1);
-                    half3 t2 = mix(hlTint, half3(1.10h, 0.88h, 0.86h), isRed2);
-                    g1 *= mix(t1, half3(1.0h), isSky1);
-                    g2 *= mix(t2, half3(1.0h), isSky2);
-                }
-
-                lightScatter += (g1 + g2);
-            }
+            half falloff = half(1.20f - kPairRings[i] * 0.65f);
+            occSum += horizonOcc * falloff;
+            weightSum += falloff;
         }
-    }
 
-    half ao = 1.0h;
-    if (doAO) {
         half rawAO = occSum / max(weightSum, 0.001h);
-        rawAO = pow(saturate(rawAO * 1.30h), 1.35h);
-        ao = 1.0h - saturate(rawAO * half(u.mxaoIntensity * 0.90f));
+        rawAO = pow(saturate(rawAO * 1.40h), 1.30h);
+        ao = 1.0h - saturate(rawAO * half(u.mxaoIntensity * 0.92f) * roadMask);
     }
 
-    lightScatter *= (0.5h / 12.0h); // Scale 0.5x agar muat HDR di RGBA8Unorm
-    return half4(ao, lightScatter.r, lightScatter.g, lightScatter.b);
+    // --- 2. Dedicated Soft-Knee HDR Bloom ---
+    half3 bloomScatter = half3(0.0h);
+    if (doBloom) {
+        float bloomRad = max(3.0, u.bloomRadius * 9.5 * (u.resY / 1080.0));
+        half kneeStart = clamp(half(u.bloomThreshold), 0.35h, 0.92h);
+
+        for (int i = 0; i < 6; i++) {
+            float2 dir = kPairDirs[i];
+            float2 rotDir = float2(dir.x * cA - dir.y * sA, dir.x * sA + dir.y * cA);
+            float2 offset = rotDir * texel * (bloomRad * (0.35 + 0.65 * kPairRings[i]));
+
+            half3 b1 = colorTex.sample(s, clamp(uv + offset, float2(0.002), float2(0.998))).rgb;
+            half3 b2 = colorTex.sample(s, clamp(uv - offset, float2(0.002), float2(0.998))).rgb;
+
+            half l1 = getLuma(b1);
+            half l2 = getLuma(b2);
+
+            half k1 = smoothstep(kneeStart, 0.99h, l1);
+            half k2 = smoothstep(kneeStart, 0.99h, l2);
+
+            bloomScatter += (b1 * (k1 * k1) + b2 * (k2 * k2));
+        }
+        bloomScatter *= (0.5h / 12.0h); // Scale 0.5x agar muat di RGBA8Unorm
+    }
+
+    return half4(ao, bloomScatter.r, bloomScatter.g, bloomScatter.b);
 }
 
 // Full-Resolution Composite Pass:
-// Single 3x3 Neighborhood Reuse -> AA + RCAS + Optional Outline + Edge-Aware AO/Bloom/HL + Filmic Grade
+// Single 3x3 Neighborhood -> AA + RCAS + Optional Outline + Edge-Aware MXAO + Bloom + Filmic Grade
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -319,7 +285,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
     half3 col = base.rgb;
 
-    // 1x pembacaan 3x3 tetangga (dipakai ulang oleh AA, RCAS, Outline, dan Bilateral AO)
     half3 nL  = colorTex.sample(s, uv + float2(-texel.x,  0.0)).rgb;
     half3 nR  = colorTex.sample(s, uv + float2( texel.x,  0.0)).rgb;
     half3 nD  = colorTex.sample(s, uv + float2( 0.0, -texel.y)).rgb;
@@ -343,10 +308,10 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half lMax = max(lC, max(max(max(lL, lR), max(lD, lU)), max(max(lNW, lNE), max(lSW, lSE))));
     half edgeContrast = lMax - lMin;
 
-    bool masterOn = (u.masterEnabled > 0.5f);
+    bool mxaoMaster = (u.mxaoMasterEnabled > 0.5f);
 
     // 1. Directional Subpixel Anti-Aliasing
-    if (masterOn && edgeContrast > 0.14h) {
+    if (mxaoMaster && edgeContrast > 0.14h) {
         half edgeH = abs((lNW + lNE) - (lSW + lSE)) + 2.0h * abs(lU - lD);
         half edgeV = abs((lNW + lSW) - (lNE + lSE)) + 2.0h * abs(lL - lR);
         bool isHoriz = (edgeH >= edgeV);
@@ -361,8 +326,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, aaTarget, aaStrength);
     }
 
-    // 2. Gentle RCAS Sharpening (Anti-Ringing)
-    if (masterOn && u.sharpen > 0.01f) {
+    // 2. Gentle RCAS Sharpening
+    if (mxaoMaster && u.sharpen > 0.01f) {
         half rcasMin = min(lC, min(min(lL, lR), min(lD, lU)));
         half rcasMax = max(lC, max(max(lL, lR), max(lD, lU)));
         half amp = sqrt(saturate(min(rcasMin, 1.0h - rcasMax) / max(0.001h, rcasMax)));
@@ -372,8 +337,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = saturate((col + (nL + nR + nD + nU) * weight) / (1.0h + 4.0h * weight));
     }
 
-    // 3. Optional Silhouette Outline (Zero Extra Texture Reads)
-    if (masterOn && u.outlineEnabled > 0.5f && u.outlineIntensity > 0.01f) {
+    // 3. Optional Silhouette Outline
+    if (mxaoMaster && u.outlineEnabled > 0.5f && u.outlineIntensity > 0.01f) {
         half3 sx = (nNE + 2.0h * nR + nSE) - (nNW + 2.0h * nL + nSW);
         half3 sy = (nSW + 2.0h * nD + nSE) - (nNW + 2.0h * nU + nNE);
         half edgeLuma = length(half2(getLuma(sx), getLuma(sy))) * 0.25h;
@@ -382,77 +347,45 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col *= (1.0h - contour * skyGuard * clamp(half(u.outlineIntensity) * 0.75h, 0.0h, 0.85h));
     }
 
-    // 4. Edge-Aware MXAO + Soft HDR Bloom + Headlight Projection
-    bool hasAO    = (masterOn && u.mxaoEnabled > 0.5f && u.mxaoIntensity > 0.01f);
-    bool hasBloom = (masterOn && u.bloomIntensity > 0.01f);
-    bool hasHL    = (u.headlightEnabled > 0.5f);
+    // 4. Edge-Aware Contact MXAO & Dedicated HDR Bloom
+    bool hasAO    = (mxaoMaster && u.mxaoEnabled > 0.5f && u.mxaoIntensity > 0.01f);
+    bool hasBloom = (u.bloomEnabled > 0.5f && u.bloomIntensity > 0.01f);
 
-    if (hasAO || hasBloom || hasHL) {
-        float2 halfTexel = texel * 1.25;
+    if (hasAO || hasBloom) {
+        float2 halfTexel = texel * 1.15;
         half4 aux0 = aoTex.sample(s, uv + float2(-halfTexel.x, -halfTexel.y));
         half4 aux1 = aoTex.sample(s, uv + float2( halfTexel.x, -halfTexel.y));
         half4 aux2 = aoTex.sample(s, uv + float2(-halfTexel.x,  halfTexel.y));
         half4 aux3 = aoTex.sample(s, uv + float2( halfTexel.x,  halfTexel.y));
 
         if (hasAO) {
-            // Pakai ulang luma 3x3 yang sudah ada (tanpa extra texture reads)
-            half w0 = exp(-abs(lNW - lC) * 14.0h);
-            half w1 = exp(-abs(lNE - lC) * 14.0h);
-            half w2 = exp(-abs(lSW - lC) * 14.0h);
-            half w3 = exp(-abs(lSE - lC) * 14.0h);
+            half w0 = exp(-abs(lNW - lC) * 18.0h);
+            half w1 = exp(-abs(lNE - lC) * 18.0h);
+            half w2 = exp(-abs(lSW - lC) * 18.0h);
+            half w3 = exp(-abs(lSE - lC) * 18.0h);
             half wTot = max(w0 + w1 + w2 + w3, 0.001h);
 
             half bilateralAO = (aux0.r * w0 + aux1.r * w1 + aux2.r * w2 + aux3.r * w3) / wTot;
             half skyProtect = 1.0h - smoothstep(0.74h, 0.92h, lC);
-            col *= mix(1.0h, bilateralAO, 0.90h * skyProtect);
+            col *= mix(1.0h, bilateralAO, 0.94h * skyProtect);
         }
-
-        // Unpack scatter (* 2.0h)
-        half3 scatter = 0.5h * (aux0.gba + aux1.gba + aux2.gba + aux3.gba);
-        half3 headroom = saturate(1.0h - col);
 
         if (hasBloom) {
-            half3 glow = scatter;
-            if (int(u.presetMode + 0.5f) == 1) {
-                glow *= half3(1.06h, 1.00h, 0.90h);
-            }
-            col += glow * half(u.bloomIntensity * 0.45f) * (headroom * headroom);
-        }
+            half3 glow = 0.5h * (aux0.gba + aux1.gba + aux2.gba + aux3.gba);
+            half bWarm = half(u.bloomWarmth);
+            half3 warmTint = half3(1.0h + bWarm * 0.22h, 1.0h + bWarm * 0.08h, 1.0h - bWarm * 0.14h);
+            glow *= warmTint;
 
-        if (hasHL) {
-            int hlMode = int(u.headlightColorMode + 0.5f);
-            half3 hlTint = getHeadlightTint(hlMode);
-            half skyMask = 1.0h - smoothstep(0.76h, 0.94h, lC);
-
-            // A. Proyeksi cahaya lampu & corona halo lembut
-            half beamGain = half(u.headlightBeam * 0.45f + u.headlightCorona * 0.30f) * skyMask;
-            col += scatter * beamGain * (headroom * 0.85h + 0.15h);
-
-            // B. Specular jalan aspal & bodi kendaraan
-            if (u.headlightSpecular > 0.01f) {
-                half roadZone = smoothstep(0.45h, 0.78h, half(uv.y));
-                half microSpec = clamp(edgeContrast * 2.0h, 0.0h, 1.0h);
-                half specStrength = getLuma(scatter) * (0.35h + 0.65h * roadZone) * (0.35h + 0.65h * microSpec);
-                col += scatter * specStrength * half(u.headlightSpecular * 0.65f) * headroom;
-            }
-
-            // C. Inti lampu utama (tidak menyentuh langit siang)
-            if (u.headlightCorona > 0.01f) {
-                half isBlueSky = smoothstep(0.12h, 0.30h, col.b - max(col.r, col.g));
-                half coreMask = smoothstep(0.78h, 0.98h, lC) * skyMask * (1.0h - isBlueSky);
-                half isRedCore = smoothstep(0.15h, 0.40h, col.r - max(col.g, col.b));
-                half3 coreTint = mix(hlTint, half3(1.12h, 0.88h, 0.85h), isRedCore);
-                col = mix(col, saturate(col * coreTint + half3(0.04h)), coreMask * half(u.headlightCorona * 0.40f));
-            }
+            half3 headroom = saturate(1.0h - col);
+            col += glow * half(u.bloomIntensity * 0.85f) * (headroom * 0.82h + 0.18h);
         }
     }
 
-    // 5. Unified Filmic Color & Atmosphere (Single Pass - Adem & Natural)
-    if (masterOn) {
+    // 5. Filmic Color & Atmosphere (Adem & Natural)
+    if (mxaoMaster) {
         half lum = getLuma(col);
         half sat = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
 
-        // Natural Vibrance (menjaga warna kulit & langit tetap lembut)
         half vibBoost = 1.0h + half(u.vibrance) * (1.0h - sat) * 0.85h;
         col = mix(half3(lum), col, clamp(vibBoost, 0.5h, 1.45h));
 
@@ -461,7 +394,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half midMask = smoothstep(0.15h, 0.55h, lum) * (1.0h - smoothstep(0.65h, 0.95h, lum));
 
         if (mode == 1) {
-            // SkyGfx PS2: Radiosity sore hangat & bayangan ungu lembut
+            // SkyGfx PS2: Radiosity sore hangat
             half3 shadowTint = half3(0.010h, 0.008h, 0.018h) * (1.0h - smoothstep(0.0h, 0.48h, lum));
             col = col * half3(1.03h + warm * 0.09h * midMask,
                               1.00h + warm * 0.03h * midMask,
@@ -473,21 +406,20 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                               1.00h + warm * 0.02h * midMask,
                               1.02h + 0.04h * skyBlueMask);
         } else {
-            // ARShade HD (Adem): Seimbang, sejuk di bayangan, hangat lembut di cahaya
-            col.r *= (1.0h + warm * 0.07h * midMask);
-            col.g *= (1.0h + warm * 0.02h * midMask);
+            // ARShade Photo Match: Contact MXAO tegas + nuansa cahaya lembut
+            col.r *= (1.0h + warm * 0.08h * midMask);
+            col.g *= (1.0h + warm * 0.03h * midMask);
             col.b *= (1.0h - warm * 0.02h * midMask + warm * 0.02h * (1.0h - midMask));
         }
 
-        // Soft S-Curve Contrast (tidak menghitamkan bayangan)
         col = saturate((col - 0.5h) * half(u.contrast) + 0.5h);
     }
 
-    // 6. ACES-Inspired Highlight Roll-Off (Anti-Silau)
+    // 6. Highlight Roll-Off (Anti-Silau)
     half finalLum = getLuma(col);
-    if (finalLum > 0.70h) {
-        half over = finalLum - 0.70h;
-        half compressedLum = 0.70h + (over / (1.0h + over * 1.10h));
+    if (finalLum > 0.72h) {
+        half over = finalLum - 0.72h;
+        half compressedLum = 0.72h + (over / (1.0h + over * 1.05h));
         col *= (compressedLum / max(finalLum, 0.001h));
     }
 
@@ -556,7 +488,7 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
 }
 
 static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
-    if ((!g_masterEnabled && !g_headlightEnabled) || !cmdBuf || !drawable) return;
+    if ((!g_mxaoMasterEnabled && !g_bloomEnabled) || !cmdBuf || !drawable) return;
     if (![(id)drawable respondsToSelector:@selector(texture)]) return;
 
     @autoreleasepool {
@@ -573,15 +505,20 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [blit endEncoding];
 
         ShaderUniforms u = {
-            g_masterEnabled ? 1.0f : 0.0f,
+            g_mxaoMasterEnabled ? 1.0f : 0.0f,
             g_mxaoEnabled ? 1.0f : 0.0f,
             g_mxaoIntensity,
             g_mxaoRadius,
 
+            g_roadClean,
             g_outlineEnabled ? 1.0f : 0.0f,
             g_outlineIntensity,
-            g_outlineThickness,
+            g_bloomEnabled ? 1.0f : 0.0f,
+
             g_bloomIntensity,
+            g_bloomThreshold,
+            g_bloomRadius,
+            g_bloomWarmth,
 
             g_sharpen,
             g_contrast,
@@ -589,28 +526,18 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             g_warmth,
 
             (float)g_presetMode,
-            g_headlightEnabled ? 1.0f : 0.0f,
-            g_headlightBeam,
-            g_headlightSpread,
-
-            g_headlightSpecular,
-            g_headlightCorona,
-            (float)g_headlightColorMode,
             (float)w,
-
             (float)h,
             g_ovActive ? 1.0f : 0.0f,
+
             g_ovX,
             g_ovY,
-
             g_ovW,
-            g_ovH,
-            0.0f,
-            0.0f
+            g_ovH
         };
 
-        bool needHalfRes = (g_masterEnabled && ((g_mxaoEnabled && g_mxaoIntensity > 0.01f) || g_bloomIntensity > 0.01f)) ||
-                           g_headlightEnabled;
+        bool needHalfRes = (g_mxaoMasterEnabled && g_mxaoEnabled && g_mxaoIntensity > 0.01f) ||
+                           (g_bloomEnabled && g_bloomIntensity > 0.01f);
 
         if (needHalfRes) {
             MTLRenderPassDescriptor *aoRPD = [g_rpdCls renderPassDescriptor];
@@ -640,54 +567,41 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 }
 
 extern "C" {
-    // Unified Exports (Kompatibel penuh dengan versi sebelumnya)
-    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)      { g_masterEnabled = enabled; }
-    __attribute__((visibility("default"))) void SetAMLEnabled(bool enabled)       { g_masterEnabled = enabled; }
-
+    // MXAO & Master Exports
+    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)      { g_mxaoMasterEnabled = enabled; }
+    __attribute__((visibility("default"))) void SetAMLEnabled(bool enabled)       { g_mxaoMasterEnabled = enabled; }
     __attribute__((visibility("default"))) void SetMXAOEnabled(bool enabled)      { g_mxaoEnabled = enabled; }
     __attribute__((visibility("default"))) void SetMXAOIntensity(float v)       { g_mxaoIntensity = v; }
     __attribute__((visibility("default"))) void SetMXAORadius(float v)          { g_mxaoRadius = v; }
+    __attribute__((visibility("default"))) void SetRoadClean(float v)             { g_roadClean = v; }
 
     __attribute__((visibility("default"))) void SetOutlineEnabled(bool enabled)   { g_outlineEnabled = enabled; }
     __attribute__((visibility("default"))) void SetOutlineIntensity(float v)    { g_outlineIntensity = v; }
-    __attribute__((visibility("default"))) void SetOutlineThickness(float v)    { g_outlineThickness = v; }
 
+    // Dedicated Bloom Exports
+    __attribute__((visibility("default"))) void SetBloomEnabled(bool enabled)     { g_bloomEnabled = enabled; }
     __attribute__((visibility("default"))) void SetBloomIntensity(float v)      { g_bloomIntensity = v; }
-    __attribute__((visibility("default"))) void SetAMLBloom(float v)            { g_bloomIntensity = v; }
+    __attribute__((visibility("default"))) void SetBloomThreshold(float v)      { g_bloomThreshold = v; }
+    __attribute__((visibility("default"))) void SetBloomRadius(float v)         { g_bloomRadius = v; }
+    __attribute__((visibility("default"))) void SetBloomWarmth(float v)         { g_bloomWarmth = v; }
 
+    // Color & Detail Exports
     __attribute__((visibility("default"))) void SetSharpen(float v)             { g_sharpen = v; }
-    __attribute__((visibility("default"))) void SetAMLSharpen(float v)          { g_sharpen = v; }
-
     __attribute__((visibility("default"))) void SetContrast(float v)            { g_contrast = v; }
-    __attribute__((visibility("default"))) void SetAMLContrast(float v)         { g_contrast = v; }
-
-    __attribute__((visibility("default"))) void SetSaturation(float v)          { g_vibrance = (v - 1.0f); }
     __attribute__((visibility("default"))) void SetAMLVibrance(float v)         { g_vibrance = v; }
     __attribute__((visibility("default"))) void SetAMLWarmth(float v)           { g_warmth = v; }
-    __attribute__((visibility("default"))) void SetTechnicolor(float v)         { (void)v; }
     __attribute__((visibility("default"))) void SetColorPresetMode(int mode)      { g_presetMode = mode; }
 
     __attribute__((visibility("default"))) void SetOverlayRect(bool a, float x, float y, float w, float h) {
         g_ovActive = a; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
     }
-    __attribute__((visibility("default"))) void SetAMLOverlayRect(bool a, float x, float y, float w, float h) {
-        g_ovActive = a; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
-    }
-
-    // Headlight Exports
-    __attribute__((visibility("default"))) void SetHeadlightEnabled(bool enabled) { g_headlightEnabled = enabled; }
-    __attribute__((visibility("default"))) void SetHeadlightBeam(float v)         { g_headlightBeam = v; }
-    __attribute__((visibility("default"))) void SetHeadlightSpread(float v)       { g_headlightSpread = v; }
-    __attribute__((visibility("default"))) void SetHeadlightSpecular(float v)     { g_headlightSpecular = v; }
-    __attribute__((visibility("default"))) void SetHeadlightCorona(float v)       { g_headlightCorona = v; }
-    __attribute__((visibility("default"))) void SetHeadlightColorMode(int mode)   { g_headlightColorMode = mode; }
 
     __attribute__((visibility("default"))) const char* GetAMLDebugInfo(void) {
-        const char *modeName = (g_presetMode == 1) ? "SkyGfx PS2" : ((g_presetMode == 2) ? "SA_DirectX" : "ARShade Adem");
-        snprintf(g_amlDebugBuf, sizeof(g_amlDebugBuf), "Metal Lite: %s | %s | HL: %s",
+        const char *modeName = (g_presetMode == 1) ? "SkyGfx PS2" : ((g_presetMode == 2) ? "SA_DirectX" : "ARShade MXAO");
+        snprintf(g_amlDebugBuf, sizeof(g_amlDebugBuf), "Metal: %s | %s | Bloom: %s",
                  g_mtlDevice ? "AKTIF" : "INIT",
                  modeName,
-                 g_headlightEnabled ? "ON" : "OFF");
+                 g_bloomEnabled ? "ON" : "OFF");
         return g_amlDebugBuf;
     }
 }
