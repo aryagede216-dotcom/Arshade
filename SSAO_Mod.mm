@@ -20,18 +20,16 @@ static float g_sharpness        = 0.32f;
 static float g_tonemap          = 0.30f;
 static float g_lightGlow        = 1.05f;
 
-// Pencahayaan Matahari & Bulan
 static float g_skyLight    = 0.90f;
 static float g_lightShafts = 0.00f;
 static float g_celX = 0.5f, g_celY = 0.2f, g_celVis = 0.0f, g_celMoon = 0.0f, g_celWarm = 0.0f;
 
-// Mode 3D: MXAO memakai depth buffer game
 static bool  g_depthCapture = false;
-static float g_depthNear    = 0.9f;
-static float g_depthFar     = 300.0f;
-static float g_tanHalfFov   = 0.62f;
+static bool  g_depthFlipY   = false;
+static float g_depthNear    = 0.4f;
+static float g_depthFar     = 800.0f;
+static float g_tanHalfFov   = 0.70f;
 
-// Area menu ImGui yang tidak boleh diproses
 static bool  g_ovActive = false;
 static float g_ovX = 0.0f, g_ovY = 0.0f, g_ovW = 0.0f, g_ovH = 0.0f;
 
@@ -43,7 +41,7 @@ static char g_debugBuffer[384] = "";
 static char g_errStr[256]      = "";
 static char g_depthInfo[128]   = "3D: mati";
 
-// 28 float = 112 byte (kelipatan 16 untuk Metal constant buffer)
+// 28 float = 112 byte (kelipatan 16 byte untuk Metal constant buffer)
 struct ShaderUniforms {
     float aoIntensity;
     float aoRadius;
@@ -71,8 +69,8 @@ struct ShaderUniforms {
     float depthFar;
     float tanHalfFov;
     float depthReversed;
+    float depthFlipY;
     float _pad0;
-    float _pad1;
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
@@ -87,7 +85,6 @@ static id<MTLTexture>             g_depthCopyTex = nil;
 static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
-// Kandidat depth pada frame berjalan (dilindungi lock & CFRetain)
 static os_unfair_lock g_depthLock          = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef      g_pendDepthRef       = NULL;
 static NSUInteger     g_pendArea           = 0;
@@ -131,8 +128,8 @@ struct Uniforms {
     float depthFar;
     float tanHalfFov;
     float depthReversed;
+    float depthFlipY;
     float _pad0;
-    float _pad1;
 };
 
 struct VertexOut {
@@ -187,6 +184,7 @@ constant float2 kSpiralDirs[10] = {
 };
 
 // PASS 1: MXAO 2D (Fallback)
+// Output: R = AO, G = edge guide (luma atau normalized log-depth), B = HUD mask
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -278,27 +276,28 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
 
-    // 1. MXAO: blur bilateral dalam satuan texel AO, lalu gelapkan celah
+    // 1. MXAO: Bilateral blur menggunakan edge guide di channel G (depth pada 3D / luma pada 2D)
     if (useAO) {
         float2 aoTexel = float2(1.0 / max(float(aoTex.get_width()), 1.0),
                                 1.0 / max(float(aoTex.get_height()), 1.0));
         constexpr float2 oAO[8] = {
-            float2( 1.5,  0.0), float2(-1.5,  0.0), float2(0.0,  1.5), float2(0.0, -1.5),
-            float2( 1.2,  1.2), float2(-1.2,  1.2), float2(1.2, -1.2), float2(-1.2, -1.2)
+            float2( 1.25,  0.0), float2(-1.25,  0.0), float2(0.0,  1.25), float2(0.0, -1.25),
+            float2( 1.0,   1.0), float2(-1.0,   1.0), float2(1.0,  -1.0), float2(-1.0, -1.0)
         };
         half aoCenter = isfinite(aoC.r) ? aoC.r : 0.0h;
-        half ao = aoCenter * 2.0h;
-        half wsum = 2.0h;
+        half guideCenter = isfinite(aoC.g) ? aoC.g : baseLuma;
+        half ao = aoCenter * 2.5h;
+        half wsum = 2.5h;
         for (int i = 0; i < 8; i++) {
             half4 a = aoTex.sample(s, clamp(uv + oAO[i] * aoTexel, float2(0.002), float2(0.998)));
             if (!isfinite(a.r) || !isfinite(a.g)) continue;
-            half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.02h);
-            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + lumaDiff * 24.0h));
+            half guideDiff = max(0.0h, abs(a.g - guideCenter) - 0.015h);
+            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + guideDiff * 36.0h));
             ao += a.r * w;
             wsum += w;
         }
         half aoAmt = saturate(ao / max(wsum, 0.001h));
-        col *= (1.0h - aoAmt * 0.65h);
+        col *= (1.0h - aoAmt * 0.68h);
         col *= mix(half3(1.0h), half3(0.90h, 0.95h, 1.00h), aoAmt);
     }
 
@@ -315,8 +314,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 1.30) * edgeGuard;
     }
 
-    // 3. Light Glow: pendar lampu kendaraan & lampu jalan
-    if (u.lightGlow > 0.01) {
+    // 3. Light Glow (lewati area langit siang terang agar hemat GPU & tidak silau)
+    if (u.lightGlow > 0.01 && !(uv.y < 0.38 && baseLuma > 0.76h)) {
         constexpr float2 bDirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
             float2( 0.71, 0.71), float2(-0.71, 0.71), float2(0.71, -0.71), float2(-0.71, -0.71)
@@ -459,30 +458,37 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 }
 )METAL";
 
-// MXAO 3D: SSAO berorientasi normal tanpa halo siluet
+// ============================================================================
+// MXAO 3D: Rekonstruksi View-Space Konsisten dengan Sumbu UV Metal (+X kanan, +Y bawah, +Z maju)
+// ============================================================================
 static const char kShader3D[] = R"METAL(
+inline float2 depthUV(float2 uv, float flipY) {
+    return float2(uv.x, (flipY > 0.5) ? (1.0 - uv.y) : uv.y);
+}
+
 inline float rawToNormDepth(float d, float reversed) {
     return (reversed > 0.5) ? (1.0 - d) : d;
 }
 
 inline float linZ(float rawD, float nearZ, float farZ, float reversed) {
-    float d = clamp(rawToNormDepth(rawD, reversed), 0.0, 0.99999);
+    float d = clamp(rawToNormDepth(rawD, reversed), 0.0, 0.99998);
     return (nearZ * farZ) / max(farZ - d * (farZ - nearZ), 1e-4);
 }
 
+// View-space right-handed dengan +X kanan, +Y bawah (searah UV.y), +Z menjauhi kamera
 inline float3 viewPosAt(float2 uv, float z, float aspect, float tanHalf) {
-    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float2 ndc = uv * 2.0 - 1.0;
     return float3(ndc.x * aspect * tanHalf * z, ndc.y * tanHalf * z, z);
 }
 
 inline float2 projectView(float3 p, float aspect, float tanHalf) {
     float denom = max(p.z * tanHalf, 1e-4);
     float2 ndc = float2(p.x / (denom * max(aspect, 0.1)), p.y / denom);
-    return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    return ndc * 0.5 + 0.5;
 }
 
 inline float3 normalFromDepth(depth2d<float> dt, sampler sd, float2 uv, float z0,
-                              float aspect, float nearZ, float farZ, float th, float rev) {
+                              float aspect, float nearZ, float farZ, float th, float rev, float flipY) {
     float2 dtx = float2(1.0 / max(float(dt.get_width()), 1.0),
                         1.0 / max(float(dt.get_height()), 1.0));
     float2 uL = clamp(uv + float2(-dtx.x, 0.0), float2(0.001), float2(0.999));
@@ -490,10 +496,10 @@ inline float3 normalFromDepth(depth2d<float> dt, sampler sd, float2 uv, float z0
     float2 uU = clamp(uv + float2(0.0, -dtx.y), float2(0.001), float2(0.999));
     float2 uD = clamp(uv + float2(0.0,  dtx.y), float2(0.001), float2(0.999));
 
-    float zL = linZ(dt.sample(sd, uL), nearZ, farZ, rev);
-    float zR = linZ(dt.sample(sd, uR), nearZ, farZ, rev);
-    float zU = linZ(dt.sample(sd, uU), nearZ, farZ, rev);
-    float zD = linZ(dt.sample(sd, uD), nearZ, farZ, rev);
+    float zL = linZ(dt.sample(sd, depthUV(uL, flipY)), nearZ, farZ, rev);
+    float zR = linZ(dt.sample(sd, depthUV(uR, flipY)), nearZ, farZ, rev);
+    float zU = linZ(dt.sample(sd, depthUV(uU, flipY)), nearZ, farZ, rev);
+    float zD = linZ(dt.sample(sd, depthUV(uD, flipY)), nearZ, farZ, rev);
 
     float3 P  = viewPosAt(uv, z0, aspect, th);
     float3 Pl = viewPosAt(uL, zL, aspect, th);
@@ -501,9 +507,12 @@ inline float3 normalFromDepth(depth2d<float> dt, sampler sd, float2 uv, float z0
     float3 Pu = viewPosAt(uU, zU, aspect, th);
     float3 Pd = viewPosAt(uD, zD, aspect, th);
 
+    // Pilih sisi dengan kemiringan depth terkecil agar tepi siluet tidak merusak normal
     float3 dx = (abs(zR - z0) < abs(z0 - zL)) ? (Pr - P) : (P - Pl);
     float3 dy = (abs(zD - z0) < abs(z0 - zU)) ? (Pd - P) : (P - Pu);
-    float3 N = cross(dy, dx);
+
+    // Dalam ruang (+X kanan, +Y bawah, +Z maju), cross(dx, dy) menghadap ke -Z (arah kamera)
+    float3 N = cross(dx, dy);
     float nl = length(N);
     N = (nl > 1e-6) ? (N / nl) : float3(0.0, 0.0, -1.0);
     if (dot(N, P) > 0.0) N = -N;
@@ -522,81 +531,92 @@ fragment half4 fs_ao_pass3d(VertexOut in [[stage_in]],
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
 
     if (isInImGuiRect(uv, u)) {
-        return half4(0.0h, centerLuma, 1.0h, 1.0h);
+        return half4(0.0h, 0.0h, 1.0h, 1.0h);
     }
     half isHUD = isThinHUDStroke(colorTex, s, uv, texel, centerLuma) ? 1.0h : 0.0h;
     if (isHUD > 0.5h || u.aoIntensity <= 0.01) {
-        return half4(0.0h, centerLuma, isHUD, 1.0h);
+        return half4(0.0h, 0.0h, isHUD, 1.0h);
     }
 
-    float rawD0 = depthTex.sample(sd, uv);
+    float rawD0 = depthTex.sample(sd, depthUV(uv, u.depthFlipY));
     if (!isfinite(rawD0)) {
-        return half4(0.0h, centerLuma, 0.0h, 1.0h);
+        return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
 
     float normD0 = rawToNormDepth(rawD0, u.depthReversed);
-    if (normD0 >= 0.9999 || normD0 <= 0.00001) {
-        return half4(0.0h, centerLuma, 0.0h, 1.0h);
+    if (normD0 >= 0.99985 || normD0 <= 0.00001) {
+        return half4(0.0h, 1.0h, 0.0h, 1.0h);
     }
 
     float nearZ   = max(u.depthNear, 0.05);
     float farZ    = max(u.depthFar, nearZ + 1.0);
-    float tanHalf = clamp(u.tanHalfFov, 0.05, 3.0);
+    float tanHalf = clamp(u.tanHalfFov, 0.10, 2.5);
     float aspect  = max(u.resX / max(u.resY, 1.0), 0.1);
 
     float z0 = linZ(rawD0, nearZ, farZ, u.depthReversed);
-    float3 P = viewPosAt(uv, z0, aspect, tanHalf);
-    float3 N = normalFromDepth(depthTex, sd, uv, z0, aspect, nearZ, farZ, tanHalf, u.depthReversed);
+    half depthGuide = half(saturate(log2(max(z0, nearZ) / nearZ) / log2(farZ / nearZ)));
 
-    float3 refv = (abs(N.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-    float3 T = normalize(cross(refv, N));
+    if (z0 > farZ * 0.70) {
+        return half4(0.0h, depthGuide, 0.0h, 1.0h);
+    }
+
+    float3 P = viewPosAt(uv, z0, aspect, tanHalf);
+    float3 N = normalFromDepth(depthTex, sd, uv, z0, aspect, nearZ, farZ, tanHalf, u.depthReversed, u.depthFlipY);
+
+    // Basis ortonormal pada permukaan (T, B, N)
+    float3 upVec = (abs(N.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 T = normalize(cross(upVec, N));
     float3 B = cross(N, T);
 
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
-    float radius = clamp(u.aoRadius * 0.75, 0.05, 5.0);
-    float bias = 0.03 + 0.002 * z0;
+    float radius = clamp(u.aoRadius * 0.85, 0.08, 4.5);
+    float bias = 0.025 + 0.0015 * z0;
     float occ = 0.0;
 
-    for (int i = 0; i < 14; i++) {
+    // 16 sampel hemisfer berorientasi normal
+    for (int i = 0; i < 16; i++) {
         float fi = float(i);
-        float t = (fi + 0.5) / 14.0;
-        float h = mix(0.18, 0.95, t);
-        float rr = sqrt(max(1.0 - h * h, 0.0));
-        float a = fi * 2.3999632 + angle0;
-        float3 dir = T * (cos(a) * rr) + B * (sin(a) * rr) + N * h;
-        float3 S = P + dir * (radius * mix(0.20, 1.0, t * t));
+        float t = (fi + 0.5) / 16.0;
+        float cosTheta = mix(0.20, 0.96, t);
+        float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+        float phi = fi * 2.3999632 + angle0;
+
+        float3 dir = T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + N * cosTheta;
+        float stepDist = radius * mix(0.18, 1.0, t * t);
+        float3 S = P + dir * stepDist;
         if (S.z <= nearZ) continue;
 
         float2 suv = projectView(S, aspect, tanHalf);
         if (suv.x <= 0.001 || suv.x >= 0.999 || suv.y <= 0.001 || suv.y >= 0.999) continue;
         if (isInImGuiRect(suv, u)) continue;
 
-        float rawDs = depthTex.sample(sd, suv);
+        float rawDs = depthTex.sample(sd, depthUV(suv, u.depthFlipY));
         if (!isfinite(rawDs)) continue;
+
         float zs = linZ(rawDs, nearZ, farZ, u.depthReversed);
         float diff = S.z - zs;
 
-        // Batasi diff < radius agar objek di depan tidak membuat halo gelap di latar belakang
-        if (diff > bias && diff < radius) {
+        // Hanya hitung oklusi dari geometri yang benar-benar berdekatan dengan permukaan P
+        if (diff > bias && diff < radius * 0.85) {
             float3 occVec = float3(S.x - P.x, S.y - P.y, zs - P.z);
             float dist = length(occVec);
-            if (dist > 1e-4) {
+            if (dist > 1e-4 && dist < radius) {
                 float ndotl = saturate(dot(N, occVec / dist));
-                float rangeCheck = 1.0 - smoothstep(radius * 0.25, radius, abs(P.z - zs));
-                occ += ndotl * rangeCheck;
+                float atten = 1.0 - smoothstep(radius * 0.20, radius * 0.85, abs(P.z - zs));
+                occ += ndotl * atten;
             }
         }
     }
 
-    float ao3 = saturate((occ / 14.0) * u.aoIntensity * 1.85);
-    ao3 *= 1.0 - smoothstep(0.35 * farZ, 0.80 * farZ, z0);
+    float ao3 = saturate((occ / 16.0) * u.aoIntensity * 2.2);
+    ao3 *= 1.0 - smoothstep(0.35 * farZ, 0.70 * farZ, z0);
     if (!isfinite(ao3)) ao3 = 0.0;
-    return half4(half(min(ao3, 0.85)), centerLuma, 0.0h, 1.0h);
+    return half4(half(min(ao3, 0.85)), depthGuide, 0.0h, 1.0h);
 }
 )METAL";
 
 // ============================================================================
-// Utilitas error shader
+// Utilitas & Pipeline Setup
 // ============================================================================
 static void StoreShaderError(NSError *err, const char *tag) {
     const char *msg = err ? [[err localizedDescription] UTF8String] : "tidak diketahui";
@@ -605,9 +625,6 @@ static void StoreShaderError(NSError *err, const char *tag) {
     if (err) NSLog(@"[ARshade] %s error: %@", tag, err);
 }
 
-// ============================================================================
-// Pipeline & Resource Setup
-// ============================================================================
 static bool BuildAOPipeline3D(id<MTLDevice> device) {
     NSError *err = nil;
     NSString *src = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShader3D];
@@ -703,7 +720,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     g_ovActive = false;
     g_ovX = 0.0f; g_ovY = 0.0f; g_ovW = 0.0f; g_ovH = 0.0f;
 
-    // Ambil kepemilikan depth frame ini (lintas command buffer dalam frame yang sama tetap valid)
     os_unfair_lock_lock(&g_depthLock);
     CFTypeRef   localDepthRef = g_pendDepthRef;
     float       depthRev      = g_pendDepthReversed;
@@ -745,13 +761,12 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
 
         bool runAOPass = (g_aoIntensity > 0.01f);
 
-        // ---- Mode 3D: validasi depth buffer frame ini ----
         id<MTLTexture> srcDepth = nil;
         if (g_depthCapture && runAOPass) {
             if (g_pipe3DFailed) {
                 snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: shader depth gagal compile (AO 2D)");
             } else if (!pendDepth) {
-                snprintf(g_depthInfo, sizeof(g_depthInfo), "%s", issue ? issue : "3D: pass scene berdepth belum terdeteksi (AO 2D)");
+                snprintf(g_depthInfo, sizeof(g_depthInfo), "%s", issue ? issue : "3D: menunggu pass scene berdepth...");
             } else if (pendDepth.device != cmdBuf.device) {
                 snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: device depth berbeda (AO 2D)");
             } else if (pendDepth.textureType != MTLTextureType2D || pendDepth.sampleCount != 1) {
@@ -762,7 +777,9 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                 srcDepth = pendDepth;
             }
         } else if (!g_depthCapture) {
-            snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: mati");
+            snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: mati (Mode 2D aktif)");
+        } else {
+            snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: standby (MXAO Intensity = 0)");
         }
 
         if (srcDepth) {
@@ -782,10 +799,11 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
             }
         }
 
-        bool use3D = (srcDepth != nil && g_depthCopyTex != nil && g_aoPipeline3D != nil);
+        bool use3D = (g_depthCapture && srcDepth != nil && g_depthCopyTex != nil && g_aoPipeline3D != nil);
         if (use3D) {
-            snprintf(g_depthInfo, sizeof(g_depthInfo), "3D AKTIF (%s): fmt %lu, %lux%lu",
+            snprintf(g_depthInfo, sizeof(g_depthInfo), "3D AKTIF (%s%s): fmt %lu, %lux%lu",
                      (depthRev > 0.5f) ? "Rev-Z" : "Std-Z",
+                     g_depthFlipY ? " FlipY" : "",
                      (unsigned long)srcDepth.pixelFormat,
                      (unsigned long)srcDepth.width,
                      (unsigned long)srcDepth.height);
@@ -836,6 +854,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         u.depthFar      = g_depthFar;
         u.tanHalfFov    = g_tanHalfFov;
         u.depthReversed = depthRev;
+        u.depthFlipY    = g_depthFlipY ? 1.0f : 0.0f;
 
         if (runAOPass) {
             MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
@@ -942,6 +961,7 @@ extern "C" {
     __attribute__((visibility("default"))) void SetLightGlow(float val)         { g_lightGlow = val; }
     __attribute__((visibility("default"))) void SetSkyLight(float val)          { g_skyLight = val; }
     __attribute__((visibility("default"))) void SetLightShafts(float val)       { g_lightShafts = val; }
+    __attribute__((visibility("default"))) void SetDepthFlipY(bool flip)        { g_depthFlipY = flip; }
 
     __attribute__((visibility("default"))) void SetCelestial(float x, float y, float vis, float isMoon, float warmth) {
         g_celX = x; g_celY = y; g_celVis = vis; g_celMoon = isMoon; g_celWarm = warmth;
@@ -968,7 +988,7 @@ extern "C" {
             if (g_pendDepthRef) { CFRelease(g_pendDepthRef); g_pendDepthRef = NULL; }
             g_pendArea = 0;
             os_unfair_lock_unlock(&g_depthLock);
-            snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: mati");
+            snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: mati (Mode 2D aktif)");
         }
     }
     __attribute__((visibility("default"))) void SetDepthParams(float nearZ, float farZ, float tanHalfFov) {
