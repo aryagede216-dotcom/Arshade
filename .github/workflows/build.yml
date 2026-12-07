@@ -1,40 +1,45 @@
-name: Build Arshade Dylibs
+name: Build ARshade Dylib
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: macos-latest
+    timeout-minutes: 15
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Compile SSAO_Mod.dylib
+      - name: Compile Objective-C++ to iOS Dylib
         run: |
-          xcrun -sdk iphoneos clang++ -std=c++14 -arch arm64 -dynamiclib \
-            -miphoneos-version-min=12.0 -fobjc-arc -O3 \
-            -install_name @executable_path/SSAO_Mod.dylib \
-            -framework Foundation -framework UIKit -framework OpenGLES -framework QuartzCore -framework CoreGraphics \
-            SSAO_Mod.mm -o SSAO_Mod.dylib
-          codesign -f -s - SSAO_Mod.dylib
+          # Cari file .mm otomatis di repo (atau ganti langsung dengan nama filemu, misal ARshade.mm)
+          SRC_FILE=$(find . -maxdepth 2 -name "*.mm" | head -n 1)
+          echo "Compiling: $SRC_FILE"
 
-      - name: Compile AMLGraphics.dylib
-        run: |
-          xcrun -sdk iphoneos clang++ -std=c++14 -arch arm64 -dynamiclib \
-            -miphoneos-version-min=12.0 -fobjc-arc -O3 \
-            -install_name @executable_path/AMLGraphics.dylib \
-            -framework Foundation -framework UIKit -framework OpenGLES -framework QuartzCore -framework CoreGraphics \
-            AMLGraphics.mm -o AMLGraphics.dylib
-          codesign -f -s - AMLGraphics.dylib
+          xcrun --sdk iphoneos clang++ \
+            -std=c++17 \
+            -ObjC++ \
+            -fobjc-arc \
+            -O2 \
+            -arch arm64 \
+            -miphoneos-version-min=13.0 \
+            -dynamiclib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework Metal \
+            -framework QuartzCore \
+            -o ARshade.dylib \
+            "$SRC_FILE"
 
-      - name: Upload Dylibs
+          # Ad-hoc sign agar tidak pernah hang menunggu keychain
+          codesign --force --sign - ARshade.dylib
+
+      - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Arshade-Dylibs
-          path: |
-            SSAO_Mod.dylib
-            AMLGraphics.dylib
+          name: ARshade-iOS-Dylib
+          path: ARshade.dylib
