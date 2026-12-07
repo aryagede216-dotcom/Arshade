@@ -5,22 +5,18 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: build-arshade-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-
-      - name: Install Clang, LLD, ldid & iOS SDK
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld curl git
-          sudo curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
-          sudo chmod +x /usr/local/bin/ldid
-          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
 
       - name: Compile Objective-C++ to iOS Dylib
         run: |
@@ -29,24 +25,17 @@ jobs:
             echo "Error: File .mm tidak ditemukan di repository!"
             exit 1
           fi
+          echo "Compiling: $SRC_FILE"
 
-          SDK_PATH=$(find /tmp/sdks -maxdepth 1 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
-          echo "Compiling $SRC_FILE using $SDK_PATH"
-
-          clang++ \
-            -target arm64-apple-ios13.0 \
-            -isysroot "$SDK_PATH" \
-            -fuse-ld=lld \
+          xcrun --sdk iphoneos clang++ \
             -std=c++17 \
             -ObjC++ \
             -fobjc-arc \
             -O2 \
+            -arch arm64 \
+            -miphoneos-version-min=13.0 \
             -dynamiclib \
             -install_name @rpath/ARshade.dylib \
-            -nodefaultlibs \
-            -lc++ \
-            -lSystem \
-            -lobjc \
             -framework Foundation \
             -framework UIKit \
             -framework Metal \
@@ -54,7 +43,7 @@ jobs:
             -o ARshade.dylib \
             "$SRC_FILE"
 
-          ldid -S ARshade.dylib
+          codesign --force --sign - ARshade.dylib
 
       - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v4
