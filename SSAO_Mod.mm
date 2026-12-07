@@ -8,15 +8,15 @@
 #include <stdio.h>
 
 static bool  g_shaderEnabled    = false;
-static float g_aoIntensity      = 1.35f;
-static float g_aoRadius         = 1.15f;
+static float g_aoIntensity      = 1.40f;
+static float g_aoRadius         = 1.20f;
 static float g_colorMod         = 0.65f;
 static float g_saturation       = 1.10f;
 static float g_vignette         = 0.14f;
 static float g_sharpness        = 0.32f;
 static float g_tonemap          = 0.30f;
 
-static bool  g_depthCapture = false;
+static bool  g_depthCapture = true;
 static bool  g_depthFlipY   = true;
 static float g_depthNear    = 0.4f;
 static float g_depthFar     = 800.0f;
@@ -31,7 +31,6 @@ static int  g_lastH = 0;
 static char g_statusStr[64]    = "Siap";
 static char g_debugBuffer[384] = "";
 static char g_errStr[256]      = "";
-static char g_depthInfo[128]   = "3D: mati";
 
 struct ShaderUniforms {
     float aoIntensity;
@@ -57,10 +56,8 @@ struct ShaderUniforms {
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
-static id<MTLRenderPipelineState> g_aoPipeline   = nil;
-static id<MTLRenderPipelineState> g_compPipeline = nil;
 static id<MTLRenderPipelineState> g_aoPipeline3D = nil;
-static bool                       g_pipe3DFailed = false;
+static id<MTLRenderPipelineState> g_compPipeline = nil;
 static MTLPixelFormat             g_mtlFormat    = MTLPixelFormatInvalid;
 static id<MTLTexture>             g_mtlCopyTex   = nil;
 static id<MTLTexture>             g_mtlAOTex     = nil;
@@ -72,12 +69,11 @@ static os_unfair_lock g_depthLock          = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef      g_pendDepthRef       = NULL;
 static NSUInteger     g_pendArea           = 0;
 static float          g_pendDepthReversed  = 0.0f;
-static const char*    g_depthIssue         = NULL;
 static Class          g_cbCls              = nil;
 static IMP            orig_renderEncDesc   = NULL;
 static bool           g_depthHookInstalled = false;
 
-static const char kShaderCommon[] = R"METAL(
+static const char kShaderSource[] = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -145,20 +141,76 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     bool vert = (abs(nD - cLuma) > 0.60h && abs(nU - cLuma) > 0.60h);
     return (horz || vert);
 }
-)METAL";
 
-static const char kShader2D[] = R"METAL(
-constant float2 kSpiralDirs[10] = {
+constant float2 kDirs3D[12] = {
     float2( 1.0000,  0.0000), float2(-0.7374,  0.6755), float2( 0.0875, -0.9962),
     float2( 0.6083,  0.7937), float2(-0.9847, -0.1743), float2( 0.8434, -0.5373),
     float2(-0.2588,  0.9659), float2(-0.4617, -0.8870), float2( 0.9397,  0.3420),
-    float2(-0.9239,  0.3827)
+    float2(-0.9239,  0.3827), float2( 0.3420, -0.9397), float2(-0.3827, -0.9239)
 };
 
-fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
-                          texture2d<half> colorTex [[texture(0)]],
-                          constant Uniforms& u [[buffer(0)]]) {
+inline float2 mapDepthUV(float2 uv, float flipY) {
+    return float2(uv.x, (flipY > 0.5) ? (1.0 - uv.y) : uv.y);
+}
+
+inline float rawToNormDepth(float d, float reversed) {
+    return (reversed > 0.5) ? (1.0 - d) : d;
+}
+
+inline float linZ(float rawD, float nearZ, float farZ, float reversed) {
+    float d = clamp(rawToNormDepth(rawD, reversed), 0.0, 0.99998);
+    return (nearZ * farZ) / max(farZ - d * (farZ - nearZ), 1e-4);
+}
+
+inline float3 viewPosAt(float2 uv, float z, float aspect, float tanHalf) {
+    float2 ndc = uv * 2.0 - 1.0;
+    return float3(ndc.x * aspect * tanHalf * z, ndc.y * tanHalf * z, z);
+}
+
+inline float2 projectView(float3 p, float aspect, float tanHalf) {
+    float denom = max(p.z * tanHalf, 1e-4);
+    float2 ndc = float2(p.x / (denom * max(aspect, 0.1)), p.y / denom);
+    return ndc * 0.5 + 0.5;
+}
+
+inline float3 normalFromDepth(depth2d<float> dt, sampler sd, float2 uv, float z0,
+                              float aspect, float nearZ, float farZ, float th, float rev, float flipY) {
+    float2 dtx = float2(1.0 / max(float(dt.get_width()), 1.0),
+                        1.0 / max(float(dt.get_height()), 1.0));
+    float2 uL = clamp(uv + float2(-dtx.x, 0.0), float2(0.001), float2(0.999));
+    float2 uR = clamp(uv + float2( dtx.x, 0.0), float2(0.001), float2(0.999));
+    float2 uU = clamp(uv + float2(0.0, -dtx.y), float2(0.001), float2(0.999));
+    float2 uD = clamp(uv + float2(0.0,  dtx.y), float2(0.001), float2(0.999));
+
+    float zL = linZ(dt.sample(sd, mapDepthUV(uL, flipY)), nearZ, farZ, rev);
+    float zR = linZ(dt.sample(sd, mapDepthUV(uR, flipY)), nearZ, farZ, rev);
+    float zU = linZ(dt.sample(sd, mapDepthUV(uU, flipY)), nearZ, farZ, rev);
+    float zD = linZ(dt.sample(sd, mapDepthUV(uD, flipY)), nearZ, farZ, rev);
+
+    float3 P  = viewPosAt(uv, z0, aspect, th);
+    float3 Pl = viewPosAt(uL, zL, aspect, th);
+    float3 Pr = viewPosAt(uR, zR, aspect, th);
+    float3 Pu = viewPosAt(uU, zU, aspect, th);
+    float3 Pd = viewPosAt(uD, zD, aspect, th);
+
+    float3 dx = (abs(zR - z0) < abs(z0 - zL)) ? (Pr - P) : (P - Pl);
+    float3 dy = (abs(zD - z0) < abs(z0 - zU)) ? (Pd - P) : (P - Pu);
+
+    float3 N = cross(dx, dy);
+    float nl = length(N);
+    N = (nl > 1e-6) ? (N / nl) : float3(0.0, 0.0, -1.0);
+    if (dot(N, P) > 0.0) N = -N;
+    return N;
+}
+
+// PASS 1: Pure MXAO 3D
+fragment half4 fs_ao_pass3d(VertexOut in [[stage_in]],
+                            texture2d<half> colorTex [[texture(0)]],
+                            depth2d<float> depthTex [[texture(1)]],
+                            constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    constexpr sampler sd(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+
     float2 uv = in.uv;
     half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
@@ -166,44 +218,71 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     if (isInImGuiRect(uv, u)) return half4(0.0h, centerLuma, 1.0h, 1.0h);
     half isHUD = isThinHUDStroke(colorTex, s, uv, texel, centerLuma) ? 1.0h : 0.0h;
     if (isHUD > 0.5h || u.aoIntensity <= 0.01) return half4(0.0h, centerLuma, isHUD, 1.0h);
-    if (uv.y < 0.50 && centerLuma > 0.86h) return half4(0.0h, centerLuma, 0.0h, 1.0h);
 
-    float scale = max(u.resY, 1.0) / 1080.0;
-    float radFactor = max(0.40, u.aoRadius);
-    float rMicro   = max(2.5, radFactor * 6.0 * scale);
-    float rAmbient = max(12.0, radFactor * 26.0 * scale);
-    half relNorm = 1.0h / (centerLuma + 0.22h);
+    float rawD0 = depthTex.sample(sd, mapDepthUV(uv, u.depthFlipY));
+    if (!isfinite(rawD0)) return half4(0.0h, centerLuma, 1.0h, 1.0h);
 
-    float jitter = ignNoise(in.position.xy);
-    float cs = cos(jitter * 6.2831853);
-    float sn = sin(jitter * 6.2831853);
+    float normD0 = rawToNormDepth(rawD0, u.depthReversed);
+    if (normD0 >= 0.9985 || normD0 <= 0.00001) return half4(0.0h, centerLuma, 1.0h, 1.0h);
+
+    float nearZ   = max(u.depthNear, 0.05);
+    float farZ    = max(u.depthFar, nearZ + 1.0);
+    float tanHalf = clamp(u.tanHalfFov, 0.10, 2.5);
+    float aspect  = max(u.resX / max(u.resY, 1.0), 0.1);
+
+    float z0 = linZ(rawD0, nearZ, farZ, u.depthReversed);
+    if (z0 > 120.0) return half4(0.0h, centerLuma, 0.0h, 1.0h);
+
+    float3 P = viewPosAt(uv, z0, aspect, tanHalf);
+    float3 N = normalFromDepth(depthTex, sd, uv, z0, aspect, nearZ, farZ, tanHalf, u.depthReversed, u.depthFlipY);
+
+    float worldRadius = clamp(u.aoRadius * 0.55, 0.06, 1.8);
+    float jitter = ignNoise(in.position.xy) * 6.2831853;
+    float cs = cos(jitter);
+    float sn = sin(jitter);
     float2x2 rot = float2x2(float2(cs, sn), float2(-sn, cs));
 
-    half nearAO = 0.0h;
-    half farAO  = 0.0h;
-    for (int i = 0; i < 10; i++) {
-        float2 dir = rot * kSpiralDirs[i];
-        bool isNear = (i < 5);
-        float t = isNear ? ((float(i) + 0.5) / 5.0) : ((float(i - 5) + 0.5) / 5.0);
-        float rad = isNear ? (rMicro * (0.35 + 0.65 * t)) : mix(rMicro * 1.4, rAmbient, t);
-        float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
-        if (isInImGuiRect(sUV, u)) continue;
+    float bias = 0.012 + 0.001 * z0;
+    float occ = 0.0;
 
-        half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
-        half skyLike = (sUV.y < 0.50) ? smoothstep(0.84h, 0.93h, sLuma) : 0.0h;
-        half diff = (sLuma - centerLuma) * relNorm;
-        if (diff > 0.06h) {
-            half w = smoothstep(0.06h, 0.45h, diff) * (1.0h - skyLike);
-            if (isNear) nearAO += w; else farAO += w;
+    for (int i = 0; i < 12; i++) {
+        float t = (float(i) + 0.5) / 12.0;
+        float2 dir2 = rot * kDirs3D[i];
+        float sampleDist = worldRadius * mix(0.2, 1.0, t);
+        float3 S = P + (N + float3(dir2, 0.0) * 0.8) * sampleDist;
+        if (S.z <= nearZ) continue;
+
+        float2 suv = projectView(S, aspect, tanHalf);
+        if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998) continue;
+        if (isInImGuiRect(suv, u)) continue;
+
+        float rawDs = depthTex.sample(sd, mapDepthUV(suv, u.depthFlipY));
+        if (!isfinite(rawDs)) continue;
+
+        float normDs = rawToNormDepth(rawDs, u.depthReversed);
+        if (normDs >= 0.9985 || normDs <= 0.00001) continue;
+
+        float zs = linZ(rawDs, nearZ, farZ, u.depthReversed);
+        float diff = S.z - zs;
+
+        if (diff > bias && diff < worldRadius) {
+            float3 occVec = float3(S.x - P.x, S.y - P.y, zs - P.z);
+            float dist = length(occVec);
+            if (dist > 1e-4 && dist < worldRadius) {
+                float ndotl = saturate(dot(N, occVec / dist));
+                float atten = 1.0 - smoothstep(worldRadius * 0.20, worldRadius, dist);
+                occ += ndotl * atten;
+            }
         }
     }
 
-    half raw = (nearAO + farAO * 0.8h) / 5.0h;
-    half shaped = saturate(raw * 0.8h) * half(u.aoIntensity);
-    half topFade = smoothstep(0.015h, 0.07h, half(uv.y));
-    return half4(clamp(shaped * topFade, 0.0h, 0.85h), centerLuma, 0.0h, 1.0h);
+    float ao3 = saturate((occ / 12.0) * u.aoIntensity * 2.4);
+    ao3 *= 1.0 - smoothstep(70.0, 120.0, z0);
+    if (!isfinite(ao3)) ao3 = 0.0;
+    return half4(half(min(ao3, 0.85)), centerLuma, 0.0h, 1.0h);
 }
 
+// PASS 2: Komposit terkunci stabil di dunia 3D
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -233,8 +312,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
     if (useAO) {
         half aoAmt = isfinite(aoC.r) ? aoC.r : 0.0h;
-        col *= (1.0h - aoAmt * 0.70h);
-        col *= mix(half3(1.0h), half3(0.92h, 0.96h, 1.00h), aoAmt);
+        col *= (1.0h - aoAmt * 0.72h);
+        col *= mix(half3(1.0h), half3(0.91h, 0.95h, 1.00h), aoAmt);
     }
 
     if (u.sharpness > 0.01) {
@@ -275,144 +354,6 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 }
 )METAL";
 
-static const char kShader3D[] = R"METAL(
-constant float2 kDirs3D[12] = {
-    float2( 1.0000,  0.0000), float2(-0.7374,  0.6755), float2( 0.0875, -0.9962),
-    float2( 0.6083,  0.7937), float2(-0.9847, -0.1743), float2( 0.8434, -0.5373),
-    float2(-0.2588,  0.9659), float2(-0.4617, -0.8870), float2( 0.9397,  0.3420),
-    float2(-0.9239,  0.3827), float2( 0.3420, -0.9397), float2(-0.3827, -0.9239)
-};
-
-inline float2 mapDepthUV(float2 uv, float flipY) {
-    return float2(uv.x, (flipY > 0.5) ? (1.0 - uv.y) : uv.y);
-}
-
-inline float rawToNormDepth(float d, float reversed) {
-    return (reversed > 0.5) ? (1.0 - d) : d;
-}
-
-inline float linZ(float rawD, float nearZ, float farZ, float reversed) {
-    float d = clamp(rawToNormDepth(rawD, reversed), 0.0, 0.99998);
-    return (nearZ * farZ) / max(farZ - d * (farZ - nearZ), 1e-4);
-}
-
-inline float3 viewPosAt(float2 uv, float z, float aspect, float tanHalf) {
-    float2 ndc = uv * 2.0 - 1.0;
-    return float3(ndc.x * aspect * tanHalf * z, ndc.y * tanHalf * z, z);
-}
-
-inline float3 normalFromDepth(depth2d<float> dt, sampler sd, float2 uv, float z0,
-                              float aspect, float nearZ, float farZ, float th, float rev, float flipY) {
-    float2 dtx = float2(1.0 / max(float(dt.get_width()), 1.0),
-                        1.0 / max(float(dt.get_height()), 1.0));
-    float2 uL = clamp(uv + float2(-dtx.x, 0.0), float2(0.001), float2(0.999));
-    float2 uR = clamp(uv + float2( dtx.x, 0.0), float2(0.001), float2(0.999));
-    float2 uU = clamp(uv + float2(0.0, -dtx.y), float2(0.001), float2(0.999));
-    float2 uD = clamp(uv + float2(0.0,  dtx.y), float2(0.001), float2(0.999));
-
-    float zL = linZ(dt.sample(sd, mapDepthUV(uL, flipY)), nearZ, farZ, rev);
-    float zR = linZ(dt.sample(sd, mapDepthUV(uR, flipY)), nearZ, farZ, rev);
-    float zU = linZ(dt.sample(sd, mapDepthUV(uU, flipY)), nearZ, farZ, rev);
-    float zD = linZ(dt.sample(sd, mapDepthUV(uD, flipY)), nearZ, farZ, rev);
-
-    float3 P  = viewPosAt(uv, z0, aspect, th);
-    float3 Pl = viewPosAt(uL, zL, aspect, th);
-    float3 Pr = viewPosAt(uR, zR, aspect, th);
-    float3 Pu = viewPosAt(uU, zU, aspect, th);
-    float3 Pd = viewPosAt(uD, zD, aspect, th);
-
-    float3 dx = (abs(zR - z0) < abs(z0 - zL)) ? (Pr - P) : (P - Pl);
-    float3 dy = (abs(zD - z0) < abs(z0 - zU)) ? (Pd - P) : (P - Pu);
-
-    float3 N = cross(dx, dy);
-    float nl = length(N);
-    N = (nl > 1e-6) ? (N / nl) : float3(0.0, 0.0, -1.0);
-    if (dot(N, P) > 0.0) N = -N;
-    return N;
-}
-
-fragment half4 fs_ao_pass3d(VertexOut in [[stage_in]],
-                            texture2d<half> colorTex [[texture(0)]],
-                            depth2d<float> depthTex [[texture(1)]],
-                            constant Uniforms& u [[buffer(0)]]) {
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    constexpr sampler sd(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
-
-    float2 uv = in.uv;
-    half centerLuma = getLuma(colorTex.sample(s, uv).rgb);
-    float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
-
-    if (isInImGuiRect(uv, u)) return half4(0.0h, 0.0h, 1.0h, 1.0h);
-    half isHUD = isThinHUDStroke(colorTex, s, uv, texel, centerLuma) ? 1.0h : 0.0h;
-    if (isHUD > 0.5h || u.aoIntensity <= 0.01) return half4(0.0h, 0.0h, isHUD, 1.0h);
-
-    float rawD0 = depthTex.sample(sd, mapDepthUV(uv, u.depthFlipY));
-    if (!isfinite(rawD0)) return half4(0.0h, 1.0h, 0.0h, 1.0h);
-
-    float normD0 = rawToNormDepth(rawD0, u.depthReversed);
-    if (normD0 >= 0.9985 || normD0 <= 0.00001) return half4(0.0h, 1.0h, 0.0h, 1.0h);
-
-    float nearZ   = max(u.depthNear, 0.05);
-    float farZ    = max(u.depthFar, nearZ + 1.0);
-    float tanHalf = clamp(u.tanHalfFov, 0.10, 2.5);
-    float aspect  = max(u.resX / max(u.resY, 1.0), 0.1);
-
-    float z0 = linZ(rawD0, nearZ, farZ, u.depthReversed);
-    half depthGuide = half(saturate(log2(max(z0, nearZ) / nearZ) / log2(farZ / nearZ)));
-
-    if (z0 > 120.0) return half4(0.0h, depthGuide, 0.0h, 1.0h);
-
-    float3 P = viewPosAt(uv, z0, aspect, tanHalf);
-    float3 N = normalFromDepth(depthTex, sd, uv, z0, aspect, nearZ, farZ, tanHalf, u.depthReversed, u.depthFlipY);
-
-    float scale = max(u.resY, 1.0) / 1080.0;
-    float worldRadius = clamp(u.aoRadius * 0.55, 0.06, 1.8);
-    float projPx = (worldRadius / max(z0 * tanHalf, 0.25)) * (u.resY * 0.5);
-    float maxScreenPx = clamp(projPx, 3.0 * scale, 28.0 * scale * max(0.5, u.aoRadius));
-
-    float jitter = ignNoise(in.position.xy) * 6.2831853;
-    float cs = cos(jitter);
-    float sn = sin(jitter);
-    float2x2 rot = float2x2(float2(cs, sn), float2(-sn, cs));
-
-    float bias = 0.012 + 0.001 * z0;
-    float occ = 0.0;
-
-    for (int i = 0; i < 12; i++) {
-        float t = (float(i) + 0.5) / 12.0;
-        float2 dir2 = rot * kDirs3D[i];
-        float pxRad = mix(1.5 * scale, maxScreenPx, t);
-        float2 suv = uv + dir2 * texel * pxRad;
-        if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998) continue;
-        if (isInImGuiRect(suv, u)) continue;
-
-        float rawDs = depthTex.sample(sd, mapDepthUV(suv, u.depthFlipY));
-        if (!isfinite(rawDs)) continue;
-
-        float normDs = rawToNormDepth(rawDs, u.depthReversed);
-        if (normDs >= 0.9985 || normDs <= 0.00001) continue;
-
-        float zs = linZ(rawDs, nearZ, farZ, u.depthReversed);
-        float3 Ps = viewPosAt(suv, zs, aspect, tanHalf);
-        float3 V = Ps - P;
-        float dist3D = length(V);
-
-        if (dist3D > bias && dist3D < worldRadius) {
-            float ndotv = dot(N, V / dist3D);
-            if (ndotv > 0.06) {
-                float falloff = 1.0 - smoothstep(worldRadius * 0.20, worldRadius, dist3D);
-                occ += saturate(ndotv) * falloff;
-            }
-        }
-    }
-
-    float ao3 = saturate((occ / 12.0) * u.aoIntensity * 2.4);
-    ao3 *= 1.0 - smoothstep(70.0, 120.0, z0);
-    if (!isfinite(ao3)) ao3 = 0.0;
-    return half4(half(min(ao3, 0.85)), depthGuide, 0.0h, 1.0h);
-}
-)METAL";
-
 static void StoreShaderError(NSError *err, const char *tag) {
     const char *msg = err ? [[err localizedDescription] UTF8String] : "tidak diketahui";
     snprintf(g_errStr, sizeof(g_errStr), "%s: %.180s", tag, msg ? msg : "?");
@@ -420,51 +361,39 @@ static void StoreShaderError(NSError *err, const char *tag) {
     if (err) NSLog(@"[ARshade] %s error: %@", tag, err);
 }
 
-static bool BuildAOPipeline3D(id<MTLDevice> device) {
+static bool BuildPipelines(id<MTLDevice> device, MTLPixelFormat format) {
     NSError *err = nil;
-    NSString *src = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShader3D];
-    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-    if (!lib) { StoreShaderError(err, "AO 3D"); return false; }
-    id<MTLFunction> vs = [lib newFunctionWithName:@"vs_main"];
-    id<MTLFunction> fs = [lib newFunctionWithName:@"fs_ao_pass3d"];
-    if (!vs || !fs) return false;
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(kShaderSource) options:nil error:&err];
+    if (!lib) { StoreShaderError(err, "Shader 3D"); return false; }
+
+    id<MTLFunction> vs     = [lib newFunctionWithName:@"vs_main"];
+    id<MTLFunction> fsAO   = [lib newFunctionWithName:@"fs_ao_pass3d"];
+    id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_composite_pass"];
+    if (!vs || !fsAO || !fsComp) return false;
 
     Class descCls = objc_getClass("MTLRenderPipelineDescriptor");
     if (!descCls) return false;
-    MTLRenderPipelineDescriptor *d = [[descCls alloc] init];
-    d.vertexFunction = vs;
-    d.fragmentFunction = fs;
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    g_aoPipeline3D = [device newRenderPipelineStateWithDescriptor:d error:&err];
-    return (g_aoPipeline3D != nil);
+
+    MTLRenderPipelineDescriptor *aoDesc = [[descCls alloc] init];
+    aoDesc.vertexFunction = vs;
+    aoDesc.fragmentFunction = fsAO;
+    aoDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    g_aoPipeline3D = [device newRenderPipelineStateWithDescriptor:aoDesc error:&err];
+
+    MTLRenderPipelineDescriptor *compDesc = [[descCls alloc] init];
+    compDesc.vertexFunction = vs;
+    compDesc.fragmentFunction = fsComp;
+    compDesc.colorAttachments[0].pixelFormat = format;
+    g_compPipeline = [device newRenderPipelineStateWithDescriptor:compDesc error:&err];
+
+    return (g_aoPipeline3D != nil && g_compPipeline != nil);
 }
 
 static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
     if (!device || format == MTLPixelFormatInvalid || w < 4 || h < 4) return false;
 
-    if (!g_aoPipeline || !g_compPipeline || g_mtlFormat != format) {
-        NSError *err = nil;
-        NSString *src = [NSString stringWithFormat:@"%s\n%s", kShaderCommon, kShader2D];
-        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-        if (!lib) return false;
-        id<MTLFunction> vs     = [lib newFunctionWithName:@"vs_main"];
-        id<MTLFunction> fsAO   = [lib newFunctionWithName:@"fs_ao_pass"];
-        id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_composite_pass"];
-        if (!vs || !fsAO || !fsComp) return false;
-
-        Class descCls = objc_getClass("MTLRenderPipelineDescriptor");
-        MTLRenderPipelineDescriptor *aoDesc = [[descCls alloc] init];
-        aoDesc.vertexFunction = vs;
-        aoDesc.fragmentFunction = fsAO;
-        aoDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        g_aoPipeline = [device newRenderPipelineStateWithDescriptor:aoDesc error:&err];
-
-        MTLRenderPipelineDescriptor *compDesc = [[descCls alloc] init];
-        compDesc.vertexFunction = vs;
-        compDesc.fragmentFunction = fsComp;
-        compDesc.colorAttachments[0].pixelFormat = format;
-        g_compPipeline = [device newRenderPipelineStateWithDescriptor:compDesc error:&err];
-
+    if (!g_aoPipeline3D || !g_compPipeline || g_mtlFormat != format) {
+        if (!BuildPipelines(device, format)) return false;
         g_mtlFormat = format;
     }
 
@@ -504,7 +433,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     float       depthRev      = g_pendDepthReversed;
     g_pendDepthRef = NULL;
     g_pendArea     = 0;
-    g_depthIssue   = NULL;
     os_unfair_lock_unlock(&g_depthLock);
 
     id<MTLTexture> pendDepth = (__bridge id<MTLTexture>)localDepthRef;
@@ -546,9 +474,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                 dtd.storageMode = MTLStorageModePrivate;
                 g_depthCopyTex = [cmdBuf.device newTextureWithDescriptor:dtd];
             }
-            if (!g_aoPipeline3D && !g_pipe3DFailed) {
-                if (!BuildAOPipeline3D(cmdBuf.device)) g_pipe3DFailed = true;
-            }
         }
 
         bool use3D = (g_depthCapture && srcDepth != nil && g_depthCopyTex != nil && g_aoPipeline3D != nil);
@@ -584,15 +509,15 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         u.depthReversed = depthRev;
         u.depthFlipY    = g_depthFlipY ? 1.0f : 0.0f;
 
-        if (runAOPass) {
+        if (runAOPass && use3D) {
             MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
             aoRPD.colorAttachments[0].texture = g_mtlAOTex;
             aoRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             aoRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> aoEnc = [cmdBuf renderCommandEncoderWithDescriptor:aoRPD];
-            [aoEnc setRenderPipelineState:(use3D ? g_aoPipeline3D : g_aoPipeline)];
+            [aoEnc setRenderPipelineState:g_aoPipeline3D];
             [aoEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
-            if (use3D) [aoEnc setFragmentTexture:g_depthCopyTex atIndex:1];
+            [aoEnc setFragmentTexture:g_depthCopyTex atIndex:1];
             [aoEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
             [aoEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [aoEnc endEncoding];
@@ -605,13 +530,13 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         id<MTLRenderCommandEncoder> compEnc = [cmdBuf renderCommandEncoderWithDescriptor:compRPD];
         [compEnc setRenderPipelineState:g_compPipeline];
         [compEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
-        [compEnc setFragmentTexture:g_mtlAOTex atIndex:1];
+        [compEnc setFragmentTexture:use3D ? g_mtlAOTex : g_mtlCopyTex atIndex:1];
         [compEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [compEnc endEncoding];
 
         g_drawnFrames++;
-        snprintf(g_statusStr, sizeof(g_statusStr), "%s %s", use3D ? "AO 3D" : "AO 2D", runAOPass ? "(2-Pass)" : "(1-Pass)");
+        snprintf(g_statusStr, sizeof(g_statusStr), "%s", use3D ? "MXAO 3D AKTIF" : "Menunggu Depth Buffer...");
     }
 }
 
@@ -680,7 +605,7 @@ extern "C" {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer), "Draw:%d | %dx%d | %s", g_drawnFrames, g_lastW, g_lastH, g_statusStr);
         return g_debugBuffer;
     }
-    __attribute__((visibility("default"))) const char* GetDepthInfo() { return g_depthInfo; }
+    __attribute__((visibility("default"))) const char* GetDepthInfo() { return g_statusStr; }
 }
 
 static IMP orig_presentDrawable = NULL;
