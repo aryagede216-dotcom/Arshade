@@ -20,9 +20,12 @@ jobs:
 
       - name: Compile Objective-C++ to iOS Dylib
         run: |
-          SRC_FILE=$(find . -maxdepth 3 -name "*.mm" | head -n 1)
+          SRC_FILE=$(grep -rl "SetSSAOEnabled" . --include="*.mm" | head -n 1)
           if [ -z "$SRC_FILE" ]; then
-            echo "Error: File .mm tidak ditemukan di repository!"
+            SRC_FILE=$(find . -maxdepth 3 -name "*.mm" ! -name "AMLGraphics.mm" | head -n 1)
+          fi
+          if [ -z "$SRC_FILE" ]; then
+            echo "Error: File .mm shader ARshade tidak ditemukan!"
             exit 1
           fi
           echo "Compiling: $SRC_FILE"
