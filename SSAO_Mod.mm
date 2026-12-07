@@ -20,18 +20,18 @@ static float g_sharpness        = 0.32f;
 static float g_tonemap          = 0.30f;
 static float g_lightGlow        = 1.05f;
 
-// Pencahayaan Matahari & Bulan (posisi dihitung Lua dari jam game dan arah kamera)
+// Pencahayaan Matahari & Bulan
 static float g_skyLight    = 0.90f;
 static float g_lightShafts = 0.00f;
 static float g_celX = 0.5f, g_celY = 0.2f, g_celVis = 0.0f, g_celMoon = 0.0f, g_celWarm = 0.0f;
 
-// Mode 3D: MXAO memakai depth buffer game bila berhasil ditangkap
+// Mode 3D: MXAO memakai depth buffer game
 static bool  g_depthCapture = false;
 static float g_depthNear    = 0.9f;
 static float g_depthFar     = 300.0f;
 static float g_tanHalfFov   = 0.62f;
 
-// Area menu ImGui yang tidak boleh diproses (dikirim Lua tiap frame)
+// Area menu ImGui yang tidak boleh diproses
 static bool  g_ovActive = false;
 static float g_ovX = 0.0f, g_ovY = 0.0f, g_ovW = 0.0f, g_ovH = 0.0f;
 
@@ -76,9 +76,9 @@ struct ShaderUniforms {
 };
 
 static id<MTLDevice>              g_mtlDevice    = nil;
-static id<MTLRenderPipelineState> g_aoPipeline   = nil;   // MXAO 2D (luminance)
+static id<MTLRenderPipelineState> g_aoPipeline   = nil;
 static id<MTLRenderPipelineState> g_compPipeline = nil;
-static id<MTLRenderPipelineState> g_aoPipeline3D = nil;   // MXAO 3D (depth)
+static id<MTLRenderPipelineState> g_aoPipeline3D = nil;
 static bool                       g_pipe3DFailed = false;
 static MTLPixelFormat             g_mtlFormat    = MTLPixelFormatInvalid;
 static id<MTLTexture>             g_mtlCopyTex   = nil;
@@ -87,15 +87,14 @@ static id<MTLTexture>             g_depthCopyTex = nil;
 static NSUInteger                 g_mtlW         = 0;
 static NSUInteger                 g_mtlH         = 0;
 
-// Kandidat depth pada frame berjalan (dilindungi lock & CFRetain agar tidak dangling/crash)
-static os_unfair_lock g_depthLock         = OS_UNFAIR_LOCK_INIT;
-static CFTypeRef      g_pendDepthRef      = NULL;
-static void*          g_pendCBPtr         = NULL;
-static NSUInteger     g_pendArea          = 0;
-static float          g_pendDepthReversed = 0.0f;
-static const char*    g_depthIssue        = NULL;
-static Class          g_cbCls             = nil;
-static IMP            orig_renderEncDesc  = NULL;
+// Kandidat depth pada frame berjalan (dilindungi lock & CFRetain)
+static os_unfair_lock g_depthLock          = OS_UNFAIR_LOCK_INIT;
+static CFTypeRef      g_pendDepthRef       = NULL;
+static NSUInteger     g_pendArea           = 0;
+static float          g_pendDepthReversed  = 0.0f;
+static const char*    g_depthIssue         = NULL;
+static Class          g_cbCls              = nil;
+static IMP            orig_renderEncDesc   = NULL;
 static bool           g_depthHookInstalled = false;
 
 // ============================================================================
@@ -168,7 +167,6 @@ inline bool isInImGuiRect(float2 uv, constant Uniforms& u) {
             uv.y >= u.ovY && uv.y <= (u.ovY + u.ovH));
 }
 
-// Goresan tipis HUD (teks/ikon) agar HUD tidak ikut diproses
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
@@ -188,7 +186,7 @@ constant float2 kSpiralDirs[10] = {
     float2(-0.9239,  0.3827)
 };
 
-// PASS 1: MXAO 2D (Fallback saat depth buffer tidak aktif/tersedia)
+// PASS 1: MXAO 2D (Fallback)
 fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
                           texture2d<half> colorTex [[texture(0)]],
                           constant Uniforms& u [[buffer(0)]]) {
@@ -249,7 +247,7 @@ fragment half4 fs_ao_pass(VertexOut in [[stage_in]],
     return half4(clamp(shaped * topFade, 0.0h, 0.85h), centerLuma, 0.0h, 1.0h);
 }
 
-// PASS 2: Komposit (tanpa shader yang bertumpuk)
+// PASS 2: Komposit
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoTex [[texture(1)]],
@@ -294,8 +292,8 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         for (int i = 0; i < 8; i++) {
             half4 a = aoTex.sample(s, clamp(uv + oAO[i] * aoTexel, float2(0.002), float2(0.998)));
             if (!isfinite(a.r) || !isfinite(a.g)) continue;
-            half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.03h);
-            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + lumaDiff * 14.0h));
+            half lumaDiff = max(0.0h, abs(a.g - baseLuma) - 0.02h);
+            half w = (a.b > 0.35h) ? 0.0h : (1.0h / (1.0h + lumaDiff * 24.0h));
             ao += a.r * w;
             wsum += w;
         }
@@ -317,7 +315,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += detail * half(u.sharpness * 1.30) * edgeGuard;
     }
 
-    // 3. Light Glow: pendar lampu kendaraan & lampu jalan (terpadu dalam 1 pass)
+    // 3. Light Glow: pendar lampu kendaraan & lampu jalan
     if (u.lightGlow > 0.01) {
         constexpr float2 bDirs[8] = {
             float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
@@ -354,7 +352,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col += (acc / 16.0h) * half(u.lightGlow * 2.4);
     }
 
-    // 4. Pencahayaan Matahari & Bulan: kabut cahaya, halo piringan, dan sinar (god rays)
+    // 4. Pencahayaan Matahari & Bulan
     if ((u.skyLight > 0.01 || u.lightShafts > 0.01) && u.celVis > 0.01) {
         float2 cpos = float2(u.celX, u.celY);
         float cdist = length((uv - cpos) * float2(aspect, 1.0));
@@ -411,7 +409,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         }
     }
 
-    // 5. ColorMod (Kontras adaptif + S-Curve + Tint atmosfer dalam satu pass)
+    // 5. ColorMod (Kontras adaptif + S-Curve + Tint atmosfer)
     if (u.colorMod > 0.01) {
         constexpr float2 envUVs[6] = {
             float2(0.35, 0.22), float2(0.65, 0.22), float2(0.45, 0.34),
@@ -461,7 +459,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 }
 )METAL";
 
-// MXAO 3D: SSAO berorientasi normal dari depth buffer (mendukung Standard-Z dan Reversed-Z)
+// MXAO 3D: SSAO berorientasi normal tanpa halo siluet
 static const char kShader3D[] = R"METAL(
 inline float rawToNormDepth(float d, float reversed) {
     return (reversed > 0.5) ? (1.0 - d) : d;
@@ -555,18 +553,18 @@ fragment half4 fs_ao_pass3d(VertexOut in [[stage_in]],
     float3 B = cross(N, T);
 
     float angle0 = ignNoise(in.position.xy) * 6.2831853;
-    float radius = clamp(u.aoRadius * 0.9, 0.05, 8.0);
+    float radius = clamp(u.aoRadius * 0.75, 0.05, 5.0);
     float bias = 0.03 + 0.002 * z0;
     float occ = 0.0;
 
     for (int i = 0; i < 14; i++) {
         float fi = float(i);
         float t = (fi + 0.5) / 14.0;
-        float h = mix(0.12, 0.95, t);
+        float h = mix(0.18, 0.95, t);
         float rr = sqrt(max(1.0 - h * h, 0.0));
         float a = fi * 2.3999632 + angle0;
         float3 dir = T * (cos(a) * rr) + B * (sin(a) * rr) + N * h;
-        float3 S = P + dir * (radius * mix(0.25, 1.0, t * t));
+        float3 S = P + dir * (radius * mix(0.20, 1.0, t * t));
         if (S.z <= nearZ) continue;
 
         float2 suv = projectView(S, aspect, tanHalf);
@@ -577,13 +575,20 @@ fragment half4 fs_ao_pass3d(VertexOut in [[stage_in]],
         if (!isfinite(rawDs)) continue;
         float zs = linZ(rawDs, nearZ, farZ, u.depthReversed);
         float diff = S.z - zs;
-        if (diff > bias && diff < radius * 2.5) {
-            float rangeCheck = smoothstep(0.0, 1.0, radius / max(abs(P.z - zs), 1e-3));
-            occ += rangeCheck;
+
+        // Batasi diff < radius agar objek di depan tidak membuat halo gelap di latar belakang
+        if (diff > bias && diff < radius) {
+            float3 occVec = float3(S.x - P.x, S.y - P.y, zs - P.z);
+            float dist = length(occVec);
+            if (dist > 1e-4) {
+                float ndotl = saturate(dot(N, occVec / dist));
+                float rangeCheck = 1.0 - smoothstep(radius * 0.25, radius, abs(P.z - zs));
+                occ += ndotl * rangeCheck;
+            }
         }
     }
 
-    float ao3 = saturate((occ / 14.0) * u.aoIntensity * 1.3);
+    float ao3 = saturate((occ / 14.0) * u.aoIntensity * 1.85);
     ao3 *= 1.0 - smoothstep(0.35 * farZ, 0.80 * farZ, z0);
     if (!isfinite(ao3)) ao3 = 0.0;
     return half4(half(min(ao3, 0.85)), centerLuma, 0.0h, 1.0h);
@@ -687,7 +692,6 @@ static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSU
     return (g_aoPipeline != nil && g_compPipeline != nil && g_mtlCopyTex != nil && g_mtlAOTex != nil);
 }
 
-// Depth16Unorm(250), Depth32Float(252), Depth24Unorm_Stencil8(255), Depth32Float_Stencil8(260)
 static bool IsSupportedDepthFormat(MTLPixelFormat f) {
     NSUInteger v = (NSUInteger)f;
     return (v == 250 || v == 252 || v == 255 || v == 260);
@@ -699,14 +703,12 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     g_ovActive = false;
     g_ovX = 0.0f; g_ovY = 0.0f; g_ovW = 0.0f; g_ovH = 0.0f;
 
-    // Ambil kepemilikan depth frame ini secara thread-safe
+    // Ambil kepemilikan depth frame ini (lintas command buffer dalam frame yang sama tetap valid)
     os_unfair_lock_lock(&g_depthLock);
     CFTypeRef   localDepthRef = g_pendDepthRef;
-    void*       localCBPtr    = g_pendCBPtr;
     float       depthRev      = g_pendDepthReversed;
     const char* issue         = g_depthIssue;
     g_pendDepthRef = NULL;
-    g_pendCBPtr    = NULL;
     g_pendArea     = 0;
     g_depthIssue   = NULL;
     os_unfair_lock_unlock(&g_depthLock);
@@ -750,8 +752,8 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
                 snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: shader depth gagal compile (AO 2D)");
             } else if (!pendDepth) {
                 snprintf(g_depthInfo, sizeof(g_depthInfo), "%s", issue ? issue : "3D: pass scene berdepth belum terdeteksi (AO 2D)");
-            } else if (localCBPtr != (__bridge void *)cmdBuf) {
-                snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: depth ada di command buffer lain (AO 2D)");
+            } else if (pendDepth.device != cmdBuf.device) {
+                snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: device depth berbeda (AO 2D)");
             } else if (pendDepth.textureType != MTLTextureType2D || pendDepth.sampleCount != 1) {
                 snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: tipe/MSAA depth tidak didukung (AO 2D)");
             } else if (!IsSupportedDepthFormat(pendDepth.pixelFormat)) {
@@ -802,7 +804,6 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         }
         [blit endEncoding];
 
-        // Command buffer sudah menahan referensi tekstur setelah encode; aman dilepas
         if (localDepthRef) {
             CFRelease(localDepthRef);
             localDepthRef = NULL;
@@ -890,8 +891,8 @@ static id hooked_renderEncDesc(id self, SEL _cmd, MTLRenderPassDescriptor *desc)
             } else {
                 NSUInteger area = (NSUInteger)ct.width * (NSUInteger)ct.height;
                 os_unfair_lock_lock(&g_depthLock);
-                // Pakai '>' agar pass scene 3D pertama tidak tertimpa pass UI/overlay berikutnya
-                if (area > g_pendArea) {
+                id<MTLTexture> curPend = (__bridge id<MTLTexture>)g_pendDepthRef;
+                if (area > g_pendArea || (area == g_pendArea && dt == curPend)) {
                     if (desc.depthAttachment.storeAction == MTLStoreActionDontCare) {
                         desc.depthAttachment.storeAction = MTLStoreActionStore;
                     }
@@ -902,10 +903,11 @@ static id hooked_renderEncDesc(id self, SEL _cmd, MTLRenderPassDescriptor *desc)
                     if (desc.depthAttachment.loadAction == MTLLoadActionClear) {
                         g_pendDepthReversed = (desc.depthAttachment.clearDepth < 0.5) ? 1.0f : 0.0f;
                     }
-                    if (g_pendDepthRef) CFRelease(g_pendDepthRef);
-                    g_pendDepthRef = CFRetain((__bridge CFTypeRef)dt);
-                    g_pendCBPtr    = (__bridge void *)self;
-                    g_pendArea     = area;
+                    if (dt != curPend) {
+                        if (g_pendDepthRef) CFRelease(g_pendDepthRef);
+                        g_pendDepthRef = CFRetain((__bridge CFTypeRef)dt);
+                    }
+                    g_pendArea = area;
                 }
                 os_unfair_lock_unlock(&g_depthLock);
             }
@@ -941,11 +943,6 @@ extern "C" {
     __attribute__((visibility("default"))) void SetSkyLight(float val)          { g_skyLight = val; }
     __attribute__((visibility("default"))) void SetLightShafts(float val)       { g_lightShafts = val; }
 
-    // Stub kompatibilitas FFI untuk shader menumpuk yang telah dihapus
-    __attribute__((visibility("default"))) void SetColorMod2(float val)         { (void)val; }
-    __attribute__((visibility("default"))) void SetGradingIntensity(float val)  { (void)val; }
-    __attribute__((visibility("default"))) void SetRoadLight(float val)         { (void)val; }
-
     __attribute__((visibility("default"))) void SetCelestial(float x, float y, float vis, float isMoon, float warmth) {
         g_celX = x; g_celY = y; g_celVis = vis; g_celMoon = isMoon; g_celWarm = warmth;
     }
@@ -958,7 +955,6 @@ extern "C" {
         g_ovH = h;
     }
 
-    // ---- Mode 3D ----
     __attribute__((visibility("default"))) void SetDepthCapture(bool on) {
         g_depthCapture = on;
         if (on) {
@@ -970,8 +966,7 @@ extern "C" {
         } else {
             os_unfair_lock_lock(&g_depthLock);
             if (g_pendDepthRef) { CFRelease(g_pendDepthRef); g_pendDepthRef = NULL; }
-            g_pendCBPtr = NULL;
-            g_pendArea  = 0;
+            g_pendArea = 0;
             os_unfair_lock_unlock(&g_depthLock);
             snprintf(g_depthInfo, sizeof(g_depthInfo), "3D: mati");
         }
