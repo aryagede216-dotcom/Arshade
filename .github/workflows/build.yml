@@ -14,15 +14,17 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install Clang, LLD & iOS SDK
+      - name: Install Clang, LLD, ldid & iOS SDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld ldid
+          sudo apt-get install -y clang lld curl git
+          sudo curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
+          sudo chmod +x /usr/local/bin/ldid
           git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
 
       - name: Compile Objective-C++ to iOS Dylib
         run: |
-          SRC_FILE=$(find . -maxdepth 2 -name "*.mm" | head -n 1)
+          SRC_FILE=$(find . -maxdepth 3 -name "*.mm" | head -n 1)
           if [ -z "$SRC_FILE" ]; then
             echo "Error: File .mm tidak ditemukan di repository!"
             exit 1
@@ -40,6 +42,7 @@ jobs:
             -fobjc-arc \
             -O2 \
             -dynamiclib \
+            -install_name @rpath/ARshade.dylib \
             -nodefaultlibs \
             -lc++ \
             -lSystem \
