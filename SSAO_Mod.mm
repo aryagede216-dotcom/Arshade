@@ -7,13 +7,13 @@
 #include <stdio.h>
 
 static bool  g_shaderEnabled = false;
-static float g_aoIntensity   = 1.25f;
-static float g_aoRadius      = 1.15f;
+static float g_aoIntensity   = 1.65f;
+static float g_aoRadius      = 1.35f;
 static float g_bloom         = 0.35f;
 static float g_colorMod      = 0.50f;
-static float g_toneup        = 0.15f;
-static float g_sharpness     = 0.35f;
-static float g_contrast      = 1.10f;
+static float g_toneup        = 0.12f;
+static float g_sharpness     = 0.38f;
+static float g_contrast      = 1.12f;
 
 static bool  g_ovActive = false;
 static float g_ovX = 0.0f, g_ovY = 0.0f, g_ovW = 0.0f, g_ovH = 0.0f;
@@ -106,19 +106,20 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
     half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    bool horz = (abs(nL - cLuma) > 0.60h && abs(nR - cLuma) > 0.60h);
-    bool vert = (abs(nD - cLuma) > 0.60h && abs(nU - cLuma) > 0.60h);
+    bool horz = (abs(nL - cLuma) > 0.62h && abs(nR - cLuma) > 0.62h);
+    bool vert = (abs(nD - cLuma) > 0.62h && abs(nU - cLuma) > 0.62h);
     return (horz || vert);
 }
 
-constant float2 kSpiralDirs[12] = {
+constant float2 kSpiralDirs[14] = {
     float2( 1.0000,  0.0000), float2(-0.7374,  0.6755), float2( 0.0875, -0.9962),
     float2( 0.6083,  0.7937), float2(-0.9847, -0.1743), float2( 0.8434, -0.5373),
     float2(-0.2588,  0.9659), float2(-0.4617, -0.8870), float2( 0.9397,  0.3420),
-    float2(-0.9239,  0.3827), float2( 0.3420, -0.9397), float2(-0.3827, -0.9239)
+    float2(-0.9239,  0.3827), float2( 0.3420, -0.9397), float2(-0.3827, -0.9239),
+    float2( 0.5000,  0.8660), float2(-0.8660, -0.5000)
 };
 
-// PASS 1: SSAO Screen-Space Biasa + Pre-filter Bloom
+// PASS 1: Single-Pass SSAO Kuat (Gaya ENB) + Bloom Pre-filter
 fragment half4 fs_ao_bloom_pass(VertexOut in [[stage_in]],
                                 texture2d<half> colorTex [[texture(0)]],
                                 constant Uniforms& u [[buffer(0)]]) {
@@ -133,58 +134,64 @@ fragment half4 fs_ao_bloom_pass(VertexOut in [[stage_in]],
     half isHUD = isThinHUDStroke(colorTex, s, uv, texel, centerLuma) ? 1.0h : 0.0h;
     if (isHUD > 0.5h) return half4(0.0h, 0.0h, 1.0h, 1.0h);
 
-    // 1. Kalkulasi SSAO Screen-Space Stabil
+    // Shadow SSAO lebih pekat & terdefinisi di lipatan (gaya ENB), tanpa menumpuk pass
     half aoVal = 0.0h;
-    if (u.aoIntensity > 0.01f && !(uv.y < 0.45 && centerLuma > 0.88h)) {
+    if (u.aoIntensity > 0.01f && !(uv.y < 0.42 && centerLuma > 0.89h)) {
         float scale = max(u.resY, 1.0) / 1080.0;
         float radFactor = clamp(u.aoRadius, 0.2f, 3.0f);
-        float rNear = max(2.5, radFactor * 6.5 * scale);
-        float rFar  = max(10.0, radFactor * 24.0 * scale);
-        half relNorm = 1.0h / (centerLuma + 0.25h);
+        float rNear = max(2.0, radFactor * 5.0 * scale);
+        float rFar  = max(12.0, radFactor * 28.0 * scale);
+        half relNorm = 1.0h / (centerLuma + 0.18h);
 
         float jitter = ignNoise(in.position.xy) * 6.2831853;
         float cs = cos(jitter);
         float sn = sin(jitter);
         float2x2 rot = float2x2(float2(cs, sn), float2(-sn, cs));
 
-        half occ = 0.0h;
-        for (int i = 0; i < 12; i++) {
+        half occNear = 0.0h;
+        half occFar  = 0.0h;
+
+        for (int i = 0; i < 14; i++) {
             float2 dir = rot * kSpiralDirs[i];
-            float t = (float(i) + 0.5) / 12.0;
-            float rad = mix(rNear, rFar, t);
+            bool nearPass = (i < 7);
+            float t = nearPass ? ((float(i) + 0.5) / 7.0) : ((float(i - 7) + 0.5) / 7.0);
+            float rad = nearPass ? mix(rNear * 0.4, rNear * 1.4, t) : mix(rNear * 1.5, rFar, t);
             float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
             if (isInImGuiRect(sUV, u)) continue;
 
             half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
-            half skyMask = (sUV.y < 0.45) ? smoothstep(0.84h, 0.94h, sLuma) : 0.0h;
+            half skyMask = (sUV.y < 0.42) ? smoothstep(0.85h, 0.95h, sLuma) : 0.0h;
             half diff = (sLuma - centerLuma) * relNorm;
-            if (diff > 0.05h) {
-                occ += smoothstep(0.05h, 0.42h, diff) * (1.0h - skyMask);
+            if (diff > 0.035h) {
+                half w = smoothstep(0.035h, 0.34h, diff) * (1.0h - skyMask);
+                if (nearPass) occNear += w * 1.25h;
+                else occFar += w * 0.95h;
             }
         }
-        half rawAO = (occ / 12.0h) * half(u.aoIntensity * 1.45);
-        half topFade = smoothstep(0.01h, 0.06h, half(uv.y));
-        aoVal = clamp(rawAO * topFade, 0.0h, 0.78h);
+
+        half rawAO = ((occNear + occFar) / 8.5h) * half(u.aoIntensity * 1.65);
+        half curvedAO = pow(saturate(rawAO), 0.85h);
+        half topFade = smoothstep(0.01h, 0.05h, half(uv.y));
+        aoVal = clamp(curvedAO * topFade, 0.0h, 0.88h);
     }
 
-    // 2. Kalkulasi Bloom Glow (Threshold Cahaya Terang)
+    // Bloom satu kali (non-stacking)
     half bloomLuma = 0.0h;
     if (u.bloom > 0.01f) {
         half3 blur = half3(0.0h);
-        float2 bOff = texel * 4.5;
+        float2 bOff = texel * 4.0;
         blur += colorTex.sample(s, clamp(uv + float2(-bOff.x, -bOff.y), 0.001, 0.999)).rgb;
         blur += colorTex.sample(s, clamp(uv + float2( bOff.x, -bOff.y), 0.001, 0.999)).rgb;
         blur += colorTex.sample(s, clamp(uv + float2(-bOff.x,  bOff.y), 0.001, 0.999)).rgb;
         blur += colorTex.sample(s, clamp(uv + float2( bOff.x,  bOff.y), 0.001, 0.999)).rgb;
         blur *= 0.25h;
-        half bL = getLuma(blur);
-        bloomLuma = max(bL - 0.62h, 0.0h) * 2.5h;
+        bloomLuma = max(getLuma(blur) - 0.65h, 0.0h) * 2.2h;
     }
 
     return half4(aoVal, bloomLuma, 0.0h, 1.0h);
 }
 
-// PASS 2: Komposit (SSAO + Bloom + ColorMod/Tint + Toneup + Sharpness + Contrast)
+// PASS 2: Komposit Tunggal (Tanpa Lapisan Menumpuk)
 fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
                                  texture2d<half> colorTex [[texture(0)]],
                                  texture2d<half> aoBloomTex [[texture(1)]],
@@ -202,11 +209,12 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half3 col = base.rgb;
     half baseLuma = getLuma(col);
 
-    // 1. Terapkan SSAO
+    // 1. Shadow SSAO pekat bergaya ENB
     if (u.aoIntensity > 0.01f) {
         half ao = isfinite(aux.r) ? aux.r : 0.0h;
-        col *= (1.0h - ao * 0.68h);
-        col *= mix(half3(1.0h), half3(0.93h, 0.96h, 1.00h), ao);
+        half shadowFactor = 1.0h - (ao * 0.82h);
+        half3 shadowTint = mix(half3(1.0h), half3(0.88h, 0.92h, 0.99h), ao);
+        col = col * shadowFactor * shadowTint;
     }
 
     // 2. Pertajam Objek (Sharpness)
@@ -218,24 +226,24 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half3 avgCross = 0.25h * (nL + nR + nD + nU);
         half localEdge = abs(baseLuma - getLuma(avgCross));
         half edgeGuard = 1.0h - smoothstep(0.18h, 0.50h, localEdge);
-        half3 detail = clamp(base.rgb - avgCross, -0.14h, 0.14h);
-        col += detail * half(u.sharpness * 1.40) * edgeGuard;
+        half3 detail = clamp(base.rgb - avgCross, -0.15h, 0.15h);
+        col += detail * half(u.sharpness * 1.45) * edgeGuard;
     }
 
     // 3. Bloom
     if (u.bloom > 0.01f) {
         half bAmt = isfinite(aux.g) ? aux.g : 0.0h;
         half3 bloomTint = mix(col, half3(1.0h, 0.96h, 0.90h), 0.35h);
-        col += bloomTint * bAmt * half(u.bloom * 0.85);
+        col += bloomTint * bAmt * half(u.bloom * 0.80);
     }
 
-    // 4. Toneup (Mencerahkan Shadow & Midtone secara Halus)
+    // 4. Toneup
     if (u.toneup > 0.01f) {
-        half lift = half(u.toneup * 0.35);
+        half lift = half(u.toneup * 0.32);
         col = col + lift * (1.0h - col) * (0.4h + 0.6h * col);
     }
 
-    // 5. ColorMod / ColorTint (Saturasi & Warm/Cool Cinematic Tint)
+    // 5. ColorMod / Tint
     if (u.colorMod > 0.01f) {
         half cm = half(u.colorMod);
         half luma = getLuma(col);
@@ -244,7 +252,7 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         col = mix(col, col * tint, saturate(cm * 0.65h));
     }
 
-    // 6. Kontras (Contrast)
+    // 6. Kontras
     if (abs(u.contrast - 1.0f) > 0.01f) {
         half c = half(u.contrast);
         col = (col - 0.5h) * c + 0.5h;
@@ -377,7 +385,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [compEnc endEncoding];
 
         g_drawnFrames++;
-        snprintf(g_statusStr, sizeof(g_statusStr), "SSAO & Shader Aktif");
+        snprintf(g_statusStr, sizeof(g_statusStr), "SSAO ENB Aktif");
     }
 }
 
