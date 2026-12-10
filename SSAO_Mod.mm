@@ -7,12 +7,11 @@
 #include <stdio.h>
 
 static bool  g_shaderEnabled = false;
-static float g_aoIntensity   = 1.65f;
-static float g_aoRadius      = 1.35f;
+static float g_timecycBoost  = 0.55f;
 static float g_bloom         = 0.35f;
 static float g_colorMod      = 0.50f;
-static float g_toneup        = 0.12f;
-static float g_sharpness     = 0.38f;
+static float g_toneup        = 0.14f;
+static float g_sharpness     = 0.40f;
 static float g_contrast      = 1.12f;
 
 static bool  g_ovActive = false;
@@ -25,8 +24,7 @@ static char g_statusStr[64]    = "Siap";
 static char g_debugBuffer[384] = "";
 
 struct ShaderUniforms {
-    float aoIntensity;
-    float aoRadius;
+    float timecycBoost;
     float bloom;
     float colorMod;
     float toneup;
@@ -39,25 +37,25 @@ struct ShaderUniforms {
     float ovY;
     float ovW;
     float ovH;
-    float _pad;
+    float _pad0;
+    float _pad1;
 };
 
-static id<MTLDevice>              g_mtlDevice    = nil;
-static id<MTLRenderPipelineState> g_aoPipeline   = nil;
-static id<MTLRenderPipelineState> g_compPipeline = nil;
-static MTLPixelFormat             g_mtlFormat    = MTLPixelFormatInvalid;
-static id<MTLTexture>             g_mtlCopyTex   = nil;
-static id<MTLTexture>             g_mtlAOTex     = nil;
-static NSUInteger                 g_mtlW         = 0;
-static NSUInteger                 g_mtlH         = 0;
+static id<MTLDevice>              g_mtlDevice     = nil;
+static id<MTLRenderPipelineState> g_bloomPipeline = nil;
+static id<MTLRenderPipelineState> g_compPipeline  = nil;
+static MTLPixelFormat             g_mtlFormat     = MTLPixelFormatInvalid;
+static id<MTLTexture>             g_mtlCopyTex    = nil;
+static id<MTLTexture>             g_mtlBloomTex   = nil;
+static NSUInteger                 g_mtlW          = 0;
+static NSUInteger                 g_mtlH          = 0;
 
-static const char kMetalShaderSource[] = R"METAL(
+static const char kSkyGfxShaderSource[] = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
 
 struct Uniforms {
-    float aoIntensity;
-    float aoRadius;
+    float timecycBoost;
     float bloom;
     float colorMod;
     float toneup;
@@ -70,7 +68,8 @@ struct Uniforms {
     float ovY;
     float ovW;
     float ovH;
-    float _pad;
+    float _pad0;
+    float _pad1;
 };
 
 struct VertexOut {
@@ -111,91 +110,51 @@ inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 te
     return (horz || vert);
 }
 
-constant float2 kSpiralDirs[14] = {
-    float2( 1.0000,  0.0000), float2(-0.7374,  0.6755), float2( 0.0875, -0.9962),
-    float2( 0.6083,  0.7937), float2(-0.9847, -0.1743), float2( 0.8434, -0.5373),
-    float2(-0.2588,  0.9659), float2(-0.4617, -0.8870), float2( 0.9397,  0.3420),
-    float2(-0.9239,  0.3827), float2( 0.3420, -0.9397), float2(-0.3827, -0.9239),
-    float2( 0.5000,  0.8660), float2(-0.8660, -0.5000)
-};
-
-// PASS 1: Single-Pass SSAO Kuat (Gaya ENB) + Bloom Pre-filter
-fragment half4 fs_ao_bloom_pass(VertexOut in [[stage_in]],
-                                texture2d<half> colorTex [[texture(0)]],
-                                constant Uniforms& u [[buffer(0)]]) {
+// PASS 1: Ekstraksi Cahaya Bloom (SkyGfx Glow)
+fragment half4 fs_bloom_pass(VertexOut in [[stage_in]],
+                             texture2d<half> colorTex [[texture(0)]],
+                             constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
 
-    half4 centerCol = colorTex.sample(s, uv);
-    half centerLuma = getLuma(centerCol.rgb);
+    half4 base = colorTex.sample(s, uv);
+    half cLuma = getLuma(base.rgb);
 
-    if (isInImGuiRect(uv, u)) return half4(0.0h, 0.0h, 1.0h, 1.0h);
-    half isHUD = isThinHUDStroke(colorTex, s, uv, texel, centerLuma) ? 1.0h : 0.0h;
-    if (isHUD > 0.5h) return half4(0.0h, 0.0h, 1.0h, 1.0h);
-
-    // Shadow SSAO lebih pekat & terdefinisi di lipatan (gaya ENB), tanpa menumpuk pass
-    half aoVal = 0.0h;
-    if (u.aoIntensity > 0.01f && !(uv.y < 0.42 && centerLuma > 0.89h)) {
-        float scale = max(u.resY, 1.0) / 1080.0;
-        float radFactor = clamp(u.aoRadius, 0.2f, 3.0f);
-        float rNear = max(2.0, radFactor * 5.0 * scale);
-        float rFar  = max(12.0, radFactor * 28.0 * scale);
-        half relNorm = 1.0h / (centerLuma + 0.18h);
-
-        float jitter = ignNoise(in.position.xy) * 6.2831853;
-        float cs = cos(jitter);
-        float sn = sin(jitter);
-        float2x2 rot = float2x2(float2(cs, sn), float2(-sn, cs));
-
-        half occNear = 0.0h;
-        half occFar  = 0.0h;
-
-        for (int i = 0; i < 14; i++) {
-            float2 dir = rot * kSpiralDirs[i];
-            bool nearPass = (i < 7);
-            float t = nearPass ? ((float(i) + 0.5) / 7.0) : ((float(i - 7) + 0.5) / 7.0);
-            float rad = nearPass ? mix(rNear * 0.4, rNear * 1.4, t) : mix(rNear * 1.5, rFar, t);
-            float2 sUV = clamp(uv + dir * texel * rad, float2(0.002), float2(0.998));
-            if (isInImGuiRect(sUV, u)) continue;
-
-            half sLuma = getLuma(colorTex.sample(s, sUV).rgb);
-            half skyMask = (sUV.y < 0.42) ? smoothstep(0.85h, 0.95h, sLuma) : 0.0h;
-            half diff = (sLuma - centerLuma) * relNorm;
-            if (diff > 0.035h) {
-                half w = smoothstep(0.035h, 0.34h, diff) * (1.0h - skyMask);
-                if (nearPass) occNear += w * 1.25h;
-                else occFar += w * 0.95h;
-            }
-        }
-
-        half rawAO = ((occNear + occFar) / 8.5h) * half(u.aoIntensity * 1.65);
-        half curvedAO = pow(saturate(rawAO), 0.85h);
-        half topFade = smoothstep(0.01h, 0.05h, half(uv.y));
-        aoVal = clamp(curvedAO * topFade, 0.0h, 0.88h);
+    if (isInImGuiRect(uv, u) || isThinHUDStroke(colorTex, s, uv, texel, cLuma)) {
+        return half4(0.0h, 0.0h, 1.0h, 1.0h);
     }
 
-    // Bloom satu kali (non-stacking)
-    half bloomLuma = 0.0h;
-    if (u.bloom > 0.01f) {
-        half3 blur = half3(0.0h);
-        float2 bOff = texel * 4.0;
-        blur += colorTex.sample(s, clamp(uv + float2(-bOff.x, -bOff.y), 0.001, 0.999)).rgb;
-        blur += colorTex.sample(s, clamp(uv + float2( bOff.x, -bOff.y), 0.001, 0.999)).rgb;
-        blur += colorTex.sample(s, clamp(uv + float2(-bOff.x,  bOff.y), 0.001, 0.999)).rgb;
-        blur += colorTex.sample(s, clamp(uv + float2( bOff.x,  bOff.y), 0.001, 0.999)).rgb;
-        blur *= 0.25h;
-        bloomLuma = max(getLuma(blur) - 0.65h, 0.0h) * 2.2h;
+    if (u.bloom <= 0.01f) {
+        return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
 
-    return half4(aoVal, bloomLuma, 0.0h, 1.0h);
+    float scale = max(u.resY, 1.0) / 1080.0;
+    float2 r1 = texel * (3.5 * scale);
+    float2 r2 = texel * (8.5 * scale);
+
+    half3 glow = half3(0.0h);
+    glow += colorTex.sample(s, clamp(uv + float2(-r1.x, -r1.y), 0.001, 0.999)).rgb * 0.20h;
+    glow += colorTex.sample(s, clamp(uv + float2( r1.x, -r1.y), 0.001, 0.999)).rgb * 0.20h;
+    glow += colorTex.sample(s, clamp(uv + float2(-r1.x,  r1.y), 0.001, 0.999)).rgb * 0.20h;
+    glow += colorTex.sample(s, clamp(uv + float2( r1.x,  r1.y), 0.001, 0.999)).rgb * 0.20h;
+    glow += colorTex.sample(s, clamp(uv + float2(-r2.x,  0.0),  0.001, 0.999)).rgb * 0.05h;
+    glow += colorTex.sample(s, clamp(uv + float2( r2.x,  0.0),  0.001, 0.999)).rgb * 0.05h;
+    glow += colorTex.sample(s, clamp(uv + float2( 0.0,  -r2.y), 0.001, 0.999)).rgb * 0.05h;
+    glow += colorTex.sample(s, clamp(uv + float2( 0.0,   r2.y), 0.001, 0.999)).rgb * 0.05h;
+
+    half gLuma = getLuma(glow);
+    half mask = smoothstep(0.58h, 0.95h, gLuma);
+    half3 bloomCol = glow * mask * 1.45h;
+
+    return half4(saturate(bloomCol), 0.0h, 1.0h);
 }
 
-// PASS 2: Komposit Tunggal (Tanpa Lapisan Menumpuk)
-fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
-                                 texture2d<half> colorTex [[texture(0)]],
-                                 texture2d<half> aoBloomTex [[texture(1)]],
-                                 constant Uniforms& u [[buffer(0)]]) {
+// PASS 2: SkyGfx Timecyc HD + Bloom + ColorMod + Toneup + Sharpness + Contrast
+fragment half4 fs_skygfx_composite(VertexOut in [[stage_in]],
+                                   texture2d<half> colorTex [[texture(0)]],
+                                   texture2d<half> bloomTex [[texture(1)]],
+                                   constant Uniforms& u [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
     float2 texel = float2(1.0 / max(u.resX, 1.0), 1.0 / max(u.resY, 1.0));
@@ -203,18 +162,21 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
     half4 base = colorTex.sample(s, uv);
     if (isInImGuiRect(uv, u)) return base;
 
-    half4 aux = aoBloomTex.sample(s, uv);
-    if (aux.b > 0.35h) return base;
+    half4 bSample = bloomTex.sample(s, uv);
+    if (bSample.b > 0.35h) return base;
 
     half3 col = base.rgb;
     half baseLuma = getLuma(col);
 
-    // 1. Shadow SSAO pekat bergaya ENB
-    if (u.aoIntensity > 0.01f) {
-        half ao = isfinite(aux.r) ? aux.r : 0.0h;
-        half shadowFactor = 1.0h - (ao * 0.82h);
-        half3 shadowTint = mix(half3(1.0h), half3(0.88h, 0.92h, 0.99h), ao);
-        col = col * shadowFactor * shadowTint;
+    // 1. Timecyc HD Enhancer (memperkaya warna langit/horizon & kedalaman bayangan timecyc)
+    if (u.timecycBoost > 0.01f) {
+        half tb = half(u.timecycBoost);
+        half skyMask = smoothstep(0.65h, 0.15h, half(uv.y)) * smoothstep(0.30h, 0.85h, baseLuma);
+        half3 horizonTint = mix(half3(0.92h, 0.97h, 1.06h), half3(1.08h, 0.96h, 0.82h), saturate(half(uv.y) * 1.35h));
+        col = mix(col, col * horizonTint, skyMask * tb * 0.55h);
+        // Pertegas gradasi timecyc tanpa menumpuk pass
+        half3 tCurve = col * (1.0h + 0.18h * tb) - 0.03h * tb * (1.0h - col);
+        col = mix(col, tCurve, saturate(tb * 0.70h));
     }
 
     // 2. Pertajam Objek (Sharpness)
@@ -227,27 +189,27 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
         half localEdge = abs(baseLuma - getLuma(avgCross));
         half edgeGuard = 1.0h - smoothstep(0.18h, 0.50h, localEdge);
         half3 detail = clamp(base.rgb - avgCross, -0.15h, 0.15h);
-        col += detail * half(u.sharpness * 1.45) * edgeGuard;
+        col += detail * half(u.sharpness * 1.50) * edgeGuard;
     }
 
-    // 3. Bloom
+    // 3. Bloom (SkyGfx)
     if (u.bloom > 0.01f) {
-        half bAmt = isfinite(aux.g) ? aux.g : 0.0h;
-        half3 bloomTint = mix(col, half3(1.0h, 0.96h, 0.90h), 0.35h);
-        col += bloomTint * bAmt * half(u.bloom * 0.80);
+        half3 bloomGlow = bSample.rgb;
+        half3 warmGlow = mix(bloomGlow, bloomGlow * half3(1.06h, 0.98h, 0.90h), 0.45h);
+        col += warmGlow * half(u.bloom * 0.85);
     }
 
-    // 4. Toneup
+    // 4. Toneup (Mengangkat bayangan gelap timecyc agar detail terlihat)
     if (u.toneup > 0.01f) {
-        half lift = half(u.toneup * 0.32);
-        col = col + lift * (1.0h - col) * (0.4h + 0.6h * col);
+        half lift = half(u.toneup * 0.34);
+        col = col + lift * (1.0h - col) * (0.45h + 0.55h * col);
     }
 
-    // 5. ColorMod / Tint
+    // 5. ColorMod / ColorTint
     if (u.colorMod > 0.01f) {
         half cm = half(u.colorMod);
         half luma = getLuma(col);
-        col = mix(half3(luma), col, 1.0h + cm * 0.35h);
+        col = mix(half3(luma), col, 1.0h + cm * 0.38h);
         half3 tint = mix(half3(0.95h, 0.98h, 1.04h), half3(1.05h, 1.00h, 0.94h), luma);
         col = mix(col, col * tint, saturate(cm * 0.65h));
     }
@@ -268,25 +230,25 @@ fragment half4 fs_composite_pass(VertexOut in [[stage_in]],
 
 static bool BuildPipelines(id<MTLDevice> device, MTLPixelFormat format) {
     NSError *err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:@(kMetalShaderSource) options:nil error:&err];
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(kSkyGfxShaderSource) options:nil error:&err];
     if (!lib) {
         snprintf(g_statusStr, sizeof(g_statusStr), "Shader Error");
         return false;
     }
 
     id<MTLFunction> vs     = [lib newFunctionWithName:@"vs_main"];
-    id<MTLFunction> fsAO   = [lib newFunctionWithName:@"fs_ao_bloom_pass"];
-    id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_composite_pass"];
-    if (!vs || !fsAO || !fsComp) return false;
+    id<MTLFunction> fsBlm  = [lib newFunctionWithName:@"fs_bloom_pass"];
+    id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_skygfx_composite"];
+    if (!vs || !fsBlm || !fsComp) return false;
 
     Class descCls = objc_getClass("MTLRenderPipelineDescriptor");
     if (!descCls) return false;
 
-    MTLRenderPipelineDescriptor *aoDesc = [[descCls alloc] init];
-    aoDesc.vertexFunction = vs;
-    aoDesc.fragmentFunction = fsAO;
-    aoDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    g_aoPipeline = [device newRenderPipelineStateWithDescriptor:aoDesc error:&err];
+    MTLRenderPipelineDescriptor *blmDesc = [[descCls alloc] init];
+    blmDesc.vertexFunction = vs;
+    blmDesc.fragmentFunction = fsBlm;
+    blmDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    g_bloomPipeline = [device newRenderPipelineStateWithDescriptor:blmDesc error:&err];
 
     MTLRenderPipelineDescriptor *compDesc = [[descCls alloc] init];
     compDesc.vertexFunction = vs;
@@ -294,29 +256,29 @@ static bool BuildPipelines(id<MTLDevice> device, MTLPixelFormat format) {
     compDesc.colorAttachments[0].pixelFormat = format;
     g_compPipeline = [device newRenderPipelineStateWithDescriptor:compDesc error:&err];
 
-    return (g_aoPipeline != nil && g_compPipeline != nil);
+    return (g_bloomPipeline != nil && g_compPipeline != nil);
 }
 
 static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
     if (!device || format == MTLPixelFormatInvalid || w < 4 || h < 4) return false;
-    if (!g_aoPipeline || !g_compPipeline || g_mtlFormat != format) {
+    if (!g_bloomPipeline || !g_compPipeline || g_mtlFormat != format) {
         if (!BuildPipelines(device, format)) return false;
         g_mtlFormat = format;
     }
 
-    if (!g_mtlCopyTex || !g_mtlAOTex || g_mtlW != w || g_mtlH != h) {
+    if (!g_mtlCopyTex || !g_mtlBloomTex || g_mtlW != w || g_mtlH != h) {
         Class tdCls = objc_getClass("MTLTextureDescriptor");
         MTLTextureDescriptor *td = [tdCls texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         g_mtlCopyTex = [device newTextureWithDescriptor:td];
 
-        NSUInteger aoW = (w / 2 > 4) ? (w / 2) : 4;
-        NSUInteger aoH = (h / 2 > 4) ? (h / 2) : 4;
-        MTLTextureDescriptor *aoTd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:aoW height:aoH mipmapped:NO];
-        aoTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-        aoTd.storageMode = MTLStorageModePrivate;
-        g_mtlAOTex = [device newTextureWithDescriptor:aoTd];
+        NSUInteger blmW = (w / 2 > 4) ? (w / 2) : 4;
+        NSUInteger blmH = (h / 2 > 4) ? (h / 2) : 4;
+        MTLTextureDescriptor *blmTd = [tdCls texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:blmW height:blmH mipmapped:NO];
+        blmTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        blmTd.storageMode = MTLStorageModePrivate;
+        g_mtlBloomTex = [device newTextureWithDescriptor:blmTd];
 
         g_mtlW = w;
         g_mtlH = h;
@@ -349,28 +311,27 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         [blit endEncoding];
 
         ShaderUniforms u = {};
-        u.aoIntensity = g_aoIntensity;
-        u.aoRadius    = g_aoRadius;
-        u.bloom       = g_bloom;
-        u.colorMod    = g_colorMod;
-        u.toneup      = g_toneup;
-        u.sharpness   = g_sharpness;
-        u.contrast    = g_contrast;
-        u.resX        = (float)w;
-        u.resY        = (float)h;
-        u.ovActive    = ovAct ? 1.0f : 0.0f;
-        u.ovX         = ovX; u.ovY = ovY; u.ovW = ovW; u.ovH = ovH;
+        u.timecycBoost = g_timecycBoost;
+        u.bloom        = g_bloom;
+        u.colorMod     = g_colorMod;
+        u.toneup       = g_toneup;
+        u.sharpness    = g_sharpness;
+        u.contrast     = g_contrast;
+        u.resX         = (float)w;
+        u.resY         = (float)h;
+        u.ovActive     = ovAct ? 1.0f : 0.0f;
+        u.ovX          = ovX; u.ovY = ovY; u.ovW = ovW; u.ovH = ovH;
 
-        MTLRenderPassDescriptor *aoRPD = [rpdCls renderPassDescriptor];
-        aoRPD.colorAttachments[0].texture = g_mtlAOTex;
-        aoRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        aoRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> aoEnc = [cmdBuf renderCommandEncoderWithDescriptor:aoRPD];
-        [aoEnc setRenderPipelineState:g_aoPipeline];
-        [aoEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
-        [aoEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-        [aoEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [aoEnc endEncoding];
+        MTLRenderPassDescriptor *blmRPD = [rpdCls renderPassDescriptor];
+        blmRPD.colorAttachments[0].texture = g_mtlBloomTex;
+        blmRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        blmRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> blmEnc = [cmdBuf renderCommandEncoderWithDescriptor:blmRPD];
+        [blmEnc setRenderPipelineState:g_bloomPipeline];
+        [blmEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
+        [blmEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [blmEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [blmEnc endEncoding];
 
         MTLRenderPassDescriptor *compRPD = [rpdCls renderPassDescriptor];
         compRPD.colorAttachments[0].texture = targetTex;
@@ -379,20 +340,19 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         id<MTLRenderCommandEncoder> compEnc = [cmdBuf renderCommandEncoderWithDescriptor:compRPD];
         [compEnc setRenderPipelineState:g_compPipeline];
         [compEnc setFragmentTexture:g_mtlCopyTex atIndex:0];
-        [compEnc setFragmentTexture:g_mtlAOTex atIndex:1];
+        [compEnc setFragmentTexture:g_mtlBloomTex atIndex:1];
         [compEnc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         [compEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [compEnc endEncoding];
 
         g_drawnFrames++;
-        snprintf(g_statusStr, sizeof(g_statusStr), "SSAO ENB Aktif");
+        snprintf(g_statusStr, sizeof(g_statusStr), "SkyGfx Timecyc HD Aktif");
     }
 }
 
 extern "C" {
-    __attribute__((visibility("default"))) void SetSSAOEnabled(bool enabled)    { g_shaderEnabled = enabled; }
-    __attribute__((visibility("default"))) void SetSSAOIntensity(float val)     { g_aoIntensity = val; }
-    __attribute__((visibility("default"))) void SetSSAORadius(float val)        { g_aoRadius = val; }
+    __attribute__((visibility("default"))) void SetShaderEnabled(bool enabled)    { g_shaderEnabled = enabled; }
+    __attribute__((visibility("default"))) void SetTimecycBoost(float val)     { g_timecycBoost = val; }
     __attribute__((visibility("default"))) void SetBloom(float val)             { g_bloom = val; }
     __attribute__((visibility("default"))) void SetColorMod(float val)          { g_colorMod = val; }
     __attribute__((visibility("default"))) void SetToneup(float val)            { g_toneup = val; }
@@ -401,7 +361,7 @@ extern "C" {
     __attribute__((visibility("default"))) void SetOverlayRect(bool active, float x, float y, float w, float h) {
         g_ovActive = active; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
     }
-    __attribute__((visibility("default"))) const char* GetSSAODebugInfo() {
+    __attribute__((visibility("default"))) const char* GetShaderDebugInfo() {
         snprintf(g_debugBuffer, sizeof(g_debugBuffer), "Draw:%d | %dx%d | %s", g_drawnFrames, g_lastW, g_lastH, g_statusStr);
         return g_debugBuffer;
     }
