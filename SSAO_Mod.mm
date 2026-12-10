@@ -6,13 +6,15 @@
 #include <dlfcn.h>
 #include <stdio.h>
 
-static bool  g_shaderEnabled = false;
-static float g_timecycBoost  = 0.55f;
-static float g_bloom         = 0.35f;
-static float g_colorMod      = 0.50f;
-static float g_toneup        = 0.14f;
-static float g_sharpness     = 0.40f;
-static float g_contrast      = 1.12f;
+// Aktifkan default true agar langsung terlihat efeknya saat masuk game
+static bool  g_shaderEnabled = true;
+static float g_timecycBoost  = 0.65f;
+static float g_bloom         = 0.42f;
+static float g_colorMod      = 0.55f;
+static float g_toneup        = 0.16f;
+static float g_sharpness     = 0.45f;
+static float g_contrast      = 1.14f;
+static float g_ps2Radiosity  = 0.45f; // Efek radiosity / pantulan warna hangat PS2
 
 static bool  g_ovActive = false;
 static float g_ovX = 0.0f, g_ovY = 0.0f, g_ovW = 0.0f, g_ovH = 0.0f;
@@ -20,9 +22,10 @@ static float g_ovX = 0.0f, g_ovY = 0.0f, g_ovW = 0.0f, g_ovH = 0.0f;
 static volatile int g_drawnFrames = 0;
 static int  g_lastW = 0;
 static int  g_lastH = 0;
-static char g_statusStr[64]    = "Siap";
-static char g_debugBuffer[384] = "";
+static char g_statusStr[128]   = "Menunggu Frame...";
+static char g_debugBuffer[512] = "";
 
+// Struct dengan alignment 16-byte yang aman untuk Metal
 struct ShaderUniforms {
     float timecycBoost;
     float bloom;
@@ -30,6 +33,7 @@ struct ShaderUniforms {
     float toneup;
     float sharpness;
     float contrast;
+    float ps2Radiosity;
     float resX;
     float resY;
     float ovActive;
@@ -61,6 +65,7 @@ struct Uniforms {
     float toneup;
     float sharpness;
     float contrast;
+    float ps2Radiosity;
     float resX;
     float resY;
     float ovActive;
@@ -100,17 +105,18 @@ inline bool isInImGuiRect(float2 uv, constant Uniforms& u) {
             uv.y >= u.ovY && uv.y <= (u.ovY + u.ovH));
 }
 
+// Deteksi elemen HUD SA:MP (teks chat, radar outline, angka uang) agar tidak ikut blur/bloom
 inline bool isThinHUDStroke(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cLuma) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
     half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    bool horz = (abs(nL - cLuma) > 0.62h && abs(nR - cLuma) > 0.62h);
-    bool vert = (abs(nD - cLuma) > 0.62h && abs(nU - cLuma) > 0.62h);
+    bool horz = (abs(nL - cLuma) > 0.65h && abs(nR - cLuma) > 0.65h);
+    bool vert = (abs(nD - cLuma) > 0.65h && abs(nU - cLuma) > 0.65h);
     return (horz || vert);
 }
 
-// PASS 1: Ekstraksi Cahaya Bloom (SkyGfx Glow)
+// PASS 1: Ekstraksi Cahaya Bloom & Radiosity (SkyGfx PS2 Glow)
 fragment half4 fs_bloom_pass(VertexOut in [[stage_in]],
                              texture2d<half> colorTex [[texture(0)]],
                              constant Uniforms& u [[buffer(0)]]) {
@@ -121,36 +127,38 @@ fragment half4 fs_bloom_pass(VertexOut in [[stage_in]],
     half4 base = colorTex.sample(s, uv);
     half cLuma = getLuma(base.rgb);
 
+    // Simpan flag HUD di channel Alpha (a = 0.0 untuk HUD, 1.0 untuk world)
     if (isInImGuiRect(uv, u) || isThinHUDStroke(colorTex, s, uv, texel, cLuma)) {
-        return half4(0.0h, 0.0h, 1.0h, 1.0h);
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
     }
 
-    if (u.bloom <= 0.01f) {
+    if (u.bloom <= 0.01f && u.ps2Radiosity <= 0.01f) {
         return half4(0.0h, 0.0h, 0.0h, 1.0h);
     }
 
     float scale = max(u.resY, 1.0) / 1080.0;
-    float2 r1 = texel * (3.5 * scale);
-    float2 r2 = texel * (8.5 * scale);
+    float2 r1 = texel * (4.0 * scale);
+    float2 r2 = texel * (10.0 * scale);
 
     half3 glow = half3(0.0h);
-    glow += colorTex.sample(s, clamp(uv + float2(-r1.x, -r1.y), 0.001, 0.999)).rgb * 0.20h;
-    glow += colorTex.sample(s, clamp(uv + float2( r1.x, -r1.y), 0.001, 0.999)).rgb * 0.20h;
-    glow += colorTex.sample(s, clamp(uv + float2(-r1.x,  r1.y), 0.001, 0.999)).rgb * 0.20h;
-    glow += colorTex.sample(s, clamp(uv + float2( r1.x,  r1.y), 0.001, 0.999)).rgb * 0.20h;
-    glow += colorTex.sample(s, clamp(uv + float2(-r2.x,  0.0),  0.001, 0.999)).rgb * 0.05h;
-    glow += colorTex.sample(s, clamp(uv + float2( r2.x,  0.0),  0.001, 0.999)).rgb * 0.05h;
-    glow += colorTex.sample(s, clamp(uv + float2( 0.0,  -r2.y), 0.001, 0.999)).rgb * 0.05h;
-    glow += colorTex.sample(s, clamp(uv + float2( 0.0,   r2.y), 0.001, 0.999)).rgb * 0.05h;
+    glow += colorTex.sample(s, clamp(uv + float2(-r1.x, -r1.y), 0.001, 0.999)).rgb * 0.18h;
+    glow += colorTex.sample(s, clamp(uv + float2( r1.x, -r1.y), 0.001, 0.999)).rgb * 0.18h;
+    glow += colorTex.sample(s, clamp(uv + float2(-r1.x,  r1.y), 0.001, 0.999)).rgb * 0.18h;
+    glow += colorTex.sample(s, clamp(uv + float2( r1.x,  r1.y), 0.001, 0.999)).rgb * 0.18h;
+    glow += colorTex.sample(s, clamp(uv + float2(-r2.x,  0.0),  0.001, 0.999)).rgb * 0.07h;
+    glow += colorTex.sample(s, clamp(uv + float2( r2.x,  0.0),  0.001, 0.999)).rgb * 0.07h;
+    glow += colorTex.sample(s, clamp(uv + float2( 0.0,  -r2.y), 0.001, 0.999)).rgb * 0.07h;
+    glow += colorTex.sample(s, clamp(uv + float2( 0.0,   r2.y), 0.001, 0.999)).rgb * 0.07h;
 
     half gLuma = getLuma(glow);
-    half mask = smoothstep(0.58h, 0.95h, gLuma);
-    half3 bloomCol = glow * mask * 1.45h;
+    half mask = smoothstep(0.48h, 0.92h, gLuma);
+    half3 bloomCol = glow * mask * 1.55h;
 
-    return half4(saturate(bloomCol), 0.0h, 1.0h);
+    // FIX: half4 hanya menerima 4 komponen (3 dari bloomCol + 1 alpha)
+    return half4(saturate(bloomCol), 1.0h);
 }
 
-// PASS 2: SkyGfx Timecyc HD + Bloom + ColorMod + Toneup + Sharpness + Contrast
+// PASS 2: SkyGfx Composite (Timecyc HD + PS2 Radiosity + Vehicle Specular Boost + Bloom)
 fragment half4 fs_skygfx_composite(VertexOut in [[stage_in]],
                                    texture2d<half> colorTex [[texture(0)]],
                                    texture2d<half> bloomTex [[texture(1)]],
@@ -163,23 +171,33 @@ fragment half4 fs_skygfx_composite(VertexOut in [[stage_in]],
     if (isInImGuiRect(uv, u)) return base;
 
     half4 bSample = bloomTex.sample(s, uv);
-    if (bSample.b > 0.35h) return base;
+    // Lewati piksel HUD yang ditandai di Pass 1
+    if (bSample.a < 0.5h) return base;
 
     half3 col = base.rgb;
     half baseLuma = getLuma(col);
 
-    // 1. Timecyc HD Enhancer (memperkaya warna langit/horizon & kedalaman bayangan timecyc)
-    if (u.timecycBoost > 0.01f) {
-        half tb = half(u.timecycBoost);
-        half skyMask = smoothstep(0.65h, 0.15h, half(uv.y)) * smoothstep(0.30h, 0.85h, baseLuma);
-        half3 horizonTint = mix(half3(0.92h, 0.97h, 1.06h), half3(1.08h, 0.96h, 0.82h), saturate(half(uv.y) * 1.35h));
-        col = mix(col, col * horizonTint, skyMask * tb * 0.55h);
-        // Pertegas gradasi timecyc tanpa menumpuk pass
-        half3 tCurve = col * (1.0h + 0.18h * tb) - 0.03h * tb * (1.0h - col);
-        col = mix(col, tCurve, saturate(tb * 0.70h));
+    // 1. SkyGfx PS2 Radiosity & Dual-Pass Color Bleed
+    if (u.ps2Radiosity > 0.01f) {
+        half rad = half(u.ps2Radiosity);
+        // Simulasi pantulan cahaya atmosferik hangat ala render PS2 GTA SA
+        half3 ps2Tint = mix(half3(0.96h, 0.98h, 1.05h), half3(1.12h, 0.96h, 0.78h), smoothstep(0.25h, 0.85h, baseLuma));
+        col = mix(col, col * ps2Tint + bSample.rgb * 0.22h, rad * 0.65h);
     }
 
-    // 2. Pertajam Objek (Sharpness)
+    // 2. Timecyc HD Enhancer (Langit lebih dalam & highlight bodi mobil lebih mengilap)
+    if (u.timecycBoost > 0.01f) {
+        half tb = half(u.timecycBoost);
+        half skyMask = smoothstep(0.68h, 0.12h, half(uv.y)) * smoothstep(0.28h, 0.85h, baseLuma);
+        half3 horizonTint = mix(half3(0.90h, 0.96h, 1.08h), half3(1.10h, 0.95h, 0.80h), saturate(half(uv.y) * 1.35h));
+        col = mix(col, col * horizonTint, skyMask * tb * 0.60h);
+
+        // Specular/Reflection highlight boost untuk permukaan mobil
+        half specMask = smoothstep(0.72h, 0.96h, baseLuma) * (1.0h - skyMask);
+        col += col * specMask * (tb * 0.35h);
+    }
+
+    // 3. Pertajam Tekstur (Adaptive Luma Sharpening)
     if (u.sharpness > 0.01f) {
         half3 nL = colorTex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = colorTex.sample(s, uv + float2( texel.x, 0.0)).rgb;
@@ -189,37 +207,36 @@ fragment half4 fs_skygfx_composite(VertexOut in [[stage_in]],
         half localEdge = abs(baseLuma - getLuma(avgCross));
         half edgeGuard = 1.0h - smoothstep(0.18h, 0.50h, localEdge);
         half3 detail = clamp(base.rgb - avgCross, -0.15h, 0.15h);
-        col += detail * half(u.sharpness * 1.50) * edgeGuard;
+        col += detail * half(u.sharpness * 1.45) * edgeGuard;
     }
 
-    // 3. Bloom (SkyGfx)
+    // 4. Bloom (SkyGfx Glow)
     if (u.bloom > 0.01f) {
         half3 bloomGlow = bSample.rgb;
-        half3 warmGlow = mix(bloomGlow, bloomGlow * half3(1.06h, 0.98h, 0.90h), 0.45h);
-        col += warmGlow * half(u.bloom * 0.85);
+        half3 warmGlow = mix(bloomGlow, bloomGlow * half3(1.08h, 0.98h, 0.88h), 0.50h);
+        col += warmGlow * half(u.bloom * 0.90);
     }
 
-    // 4. Toneup (Mengangkat bayangan gelap timecyc agar detail terlihat)
+    // 5. Toneup (Mengangkat detail area gelap tanpa membuat warna pudar)
     if (u.toneup > 0.01f) {
-        half lift = half(u.toneup * 0.34);
+        half lift = half(u.toneup * 0.32);
         col = col + lift * (1.0h - col) * (0.45h + 0.55h * col);
     }
 
-    // 5. ColorMod / ColorTint
+    // 6. ColorMod / Vibrance
     if (u.colorMod > 0.01f) {
         half cm = half(u.colorMod);
         half luma = getLuma(col);
-        col = mix(half3(luma), col, 1.0h + cm * 0.38h);
-        half3 tint = mix(half3(0.95h, 0.98h, 1.04h), half3(1.05h, 1.00h, 0.94h), luma);
-        col = mix(col, col * tint, saturate(cm * 0.65h));
+        col = mix(half3(luma), col, 1.0h + cm * 0.42h);
     }
 
-    // 6. Kontras
+    // 7. Kontras Akhir
     if (abs(u.contrast - 1.0f) > 0.01f) {
         half c = half(u.contrast);
         col = (col - 0.5h) * c + 0.5h;
     }
 
+    // Dithering halus mencegah color banding di langit
     float noise = ignNoise(in.position.xy);
     col += half((noise - 0.5) / 255.0);
     if (any(!isfinite(col))) col = base.rgb;
@@ -232,14 +249,17 @@ static bool BuildPipelines(id<MTLDevice> device, MTLPixelFormat format) {
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:@(kSkyGfxShaderSource) options:nil error:&err];
     if (!lib) {
-        snprintf(g_statusStr, sizeof(g_statusStr), "Shader Error");
+        snprintf(g_statusStr, sizeof(g_statusStr), "Shader Error: %s", err ? [[err localizedDescription] UTF8String] : "Unknown");
         return false;
     }
 
     id<MTLFunction> vs     = [lib newFunctionWithName:@"vs_main"];
     id<MTLFunction> fsBlm  = [lib newFunctionWithName:@"fs_bloom_pass"];
     id<MTLFunction> fsComp = [lib newFunctionWithName:@"fs_skygfx_composite"];
-    if (!vs || !fsBlm || !fsComp) return false;
+    if (!vs || !fsBlm || !fsComp) {
+        snprintf(g_statusStr, sizeof(g_statusStr), "Fungsi Shader Tidak Ditemukan");
+        return false;
+    }
 
     Class descCls = objc_getClass("MTLRenderPipelineDescriptor");
     if (!descCls) return false;
@@ -256,7 +276,11 @@ static bool BuildPipelines(id<MTLDevice> device, MTLPixelFormat format) {
     compDesc.colorAttachments[0].pixelFormat = format;
     g_compPipeline = [device newRenderPipelineStateWithDescriptor:compDesc error:&err];
 
-    return (g_bloomPipeline != nil && g_compPipeline != nil);
+    if (!g_bloomPipeline || !g_compPipeline) {
+        snprintf(g_statusStr, sizeof(g_statusStr), "Pipeline Error: %s", err ? [[err localizedDescription] UTF8String] : "Unknown");
+        return false;
+    }
+    return true;
 }
 
 static bool SetupMetalPipelines(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h) {
@@ -291,7 +315,8 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
     float ovX = g_ovX, ovY = g_ovY, ovW = g_ovW, ovH = g_ovH;
     g_ovActive = false;
 
-    if (!g_shaderEnabled || !cmdBuf || !drawable || ![(id)drawable respondsToSelector:@selector(texture)]) return;
+    if (!g_shaderEnabled || !cmdBuf || !drawable) return;
+    if (![(id)drawable respondsToSelector:@selector(texture)]) return;
 
     @autoreleasepool {
         id<MTLTexture> targetTex = [(id<CAMetalDrawable>)drawable texture];
@@ -307,7 +332,15 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         Class rpdCls = objc_getClass("MTLRenderPassDescriptor");
         id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
         if (!blit) return;
-        [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toTexture:g_mtlCopyTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        [blit copyFromTexture:targetTex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(w, h, 1)
+                    toTexture:g_mtlCopyTex
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
 
         ShaderUniforms u = {};
@@ -317,6 +350,7 @@ static void ProcessMetalDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> dr
         u.toneup       = g_toneup;
         u.sharpness    = g_sharpness;
         u.contrast     = g_contrast;
+        u.ps2Radiosity = g_ps2Radiosity;
         u.resX         = (float)w;
         u.resY         = (float)h;
         u.ovActive     = ovAct ? 1.0f : 0.0f;
@@ -358,6 +392,7 @@ extern "C" {
     __attribute__((visibility("default"))) void SetToneup(float val)            { g_toneup = val; }
     __attribute__((visibility("default"))) void SetSharpness(float val)         { g_sharpness = val; }
     __attribute__((visibility("default"))) void SetContrast(float val)          { g_contrast = val; }
+    __attribute__((visibility("default"))) void SetPS2Radiosity(float val)      { g_ps2Radiosity = val; }
     __attribute__((visibility("default"))) void SetOverlayRect(bool active, float x, float y, float w, float h) {
         g_ovActive = active; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
     }
@@ -370,7 +405,47 @@ extern "C" {
 static IMP orig_presentDrawable = NULL;
 static void hooked_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
     ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
-    if (orig_presentDrawable) ((void (*)(id, SEL, id<MTLDrawable>))orig_presentDrawable)(self, _cmd, drawable);
+    if (orig_presentDrawable) {
+        ((void (*)(id, SEL, id<MTLDrawable>))orig_presentDrawable)(self, _cmd, drawable);
+    }
+}
+
+static IMP orig_presentDrawableAtTime = NULL;
+static void hooked_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval presentationTime) {
+    ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
+    if (orig_presentDrawableAtTime) {
+        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAtTime)(self, _cmd, drawable, presentationTime);
+    }
+}
+
+static IMP orig_presentDrawableAfterMinDuration = NULL;
+static void hooked_presentDrawableAfterMinDuration(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval duration) {
+    ProcessMetalDrawable((id<MTLCommandBuffer>)self, drawable);
+    if (orig_presentDrawableAfterMinDuration) {
+        ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAfterMinDuration)(self, _cmd, drawable, duration);
+    }
+}
+
+static void HookCommandBufferClass(Class cbCls) {
+    if (!cbCls) return;
+
+    Method m1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
+    if (m1 && !orig_presentDrawable) {
+        orig_presentDrawable = method_getImplementation(m1);
+        method_setImplementation(m1, (IMP)hooked_presentDrawable);
+    }
+
+    Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
+    if (m2 && !orig_presentDrawableAtTime) {
+        orig_presentDrawableAtTime = method_getImplementation(m2);
+        method_setImplementation(m2, (IMP)hooked_presentDrawableAtTime);
+    }
+
+    Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
+    if (m3 && !orig_presentDrawableAfterMinDuration) {
+        orig_presentDrawableAfterMinDuration = method_getImplementation(m3);
+        method_setImplementation(m3, (IMP)hooked_presentDrawableAfterMinDuration);
+    }
 }
 
 __attribute__((constructor))
@@ -378,6 +453,7 @@ static void InitGraphicsHooks() {
     @autoreleasepool {
         dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
         dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+
         typedef id<MTLDevice> (*PFN_MTLCreateSystemDefaultDevice)(void);
         PFN_MTLCreateSystemDefaultDevice fnDev = (PFN_MTLCreateSystemDefaultDevice)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
         if (fnDev) {
@@ -385,10 +461,11 @@ static void InitGraphicsHooks() {
             if (g_mtlDevice) {
                 id<MTLCommandQueue> q = [g_mtlDevice newCommandQueue];
                 id<MTLCommandBuffer> cb = [q commandBuffer];
-                Class cbCls = [cb class];
-                if (cbCls) {
-                    Method m1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
-                    if (m1) { orig_presentDrawable = method_getImplementation(m1); method_setImplementation(m1, (IMP)hooked_presentDrawable); }
+                // Hook baik class instance maupun superclass (_MTLCommandBuffer)
+                Class cls = [cb class];
+                while (cls && cls != [NSObject class]) {
+                    HookCommandBufferClass(cls);
+                    cls = class_getSuperclass(cls);
                 }
             }
         }
