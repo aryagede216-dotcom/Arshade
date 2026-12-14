@@ -18,16 +18,37 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Compile Objective-C++ to iOS Dylib
+      - name: Cari file sumber
+        id: src
         run: |
-          # Cari file lewat fungsi khas versi baru (SG_SetCloudHD), jadi file ARshade lama tidak ikut terpilih
-          SRC_FILE=$(grep -rl "SG_SetCloudHD" . --include="*.mm" | head -n 1)
+          echo "Branch: ${GITHUB_REF_NAME}  Commit: ${GITHUB_SHA}"
+          echo "--- Semua file .mm / .m di repo ---"
+          find . -type f \( -name "*.mm" -o -name "*.m" \) -not -path "./.git/*" | sort
+          echo "-----------------------------------"
+
+          # 1) File yang berisi fungsi khas v2
+          SRC_FILE=$(grep -rIl "SG_SetCloudHD" . --include="*.mm" --include="*.m" 2>/dev/null | head -n 1)
+
+          # 2) Cadangan: cari berdasarkan nama
           if [ -z "$SRC_FILE" ]; then
-            echo "Error: SkyGfxMetal.mm (v2) tidak ditemukan! Pastikan file terbaru ada di repo."
+            SRC_FILE=$(find . -type f -iname "SkyGfxMetal*.mm" -not -path "./.git/*" | head -n 1)
+            if [ -n "$SRC_FILE" ]; then
+              echo "Peringatan: $SRC_FILE ditemukan lewat nama, tetapi tidak berisi SG_SetCloudHD."
+              echo "Ini kemungkinan versi LAMA. Upload SkyGfxMetal.mm v2 lalu commit ulang."
+            fi
+          fi
+
+          if [ -z "$SRC_FILE" ]; then
+            echo "Error: tidak ada file sumber SkyGfxMetal di repo ini."
+            echo "Pastikan SkyGfxMetal.mm (v2) sudah di-commit ke branch ${GITHUB_REF_NAME}."
             exit 1
           fi
-          echo "Compiling: $SRC_FILE"
 
+          echo "Sumber dipakai: $SRC_FILE"
+          echo "file=$SRC_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Compile Objective-C++ to iOS Dylib
+        run: |
           xcrun --sdk iphoneos clang++ \
             -std=c++17 \
             -ObjC++ \
@@ -42,7 +63,7 @@ jobs:
             -framework Metal \
             -framework QuartzCore \
             -o SkyGfxMetal.dylib \
-            "$SRC_FILE"
+            "${{ steps.src.outputs.file }}"
 
           codesign --force --sign - SkyGfxMetal.dylib
 
