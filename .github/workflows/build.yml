@@ -20,10 +20,10 @@ jobs:
 
       - name: Compile Objective-C++ to iOS Dylib
         run: |
-          # Cari file baru lewat fungsi khasnya (SG_SetEnabled), jadi file ARshade lama tidak ikut terpilih
-          SRC_FILE=$(grep -rl "SG_SetEnabled" . --include="*.mm" | head -n 1)
+          # Cari file lewat fungsi khas versi baru (SG_SetCloudHD), jadi file ARshade lama tidak ikut terpilih
+          SRC_FILE=$(grep -rl "SG_SetCloudHD" . --include="*.mm" | head -n 1)
           if [ -z "$SRC_FILE" ]; then
-            echo "Error: SkyGfxMetal.mm tidak ditemukan! Pastikan file ada di repo."
+            echo "Error: SkyGfxMetal.mm (v2) tidak ditemukan! Pastikan file terbaru ada di repo."
             exit 1
           fi
           echo "Compiling: $SRC_FILE"
@@ -49,7 +49,17 @@ jobs:
       - name: Verifikasi Export
         run: |
           lipo -info SkyGfxMetal.dylib
-          nm -gU SkyGfxMetal.dylib | grep SG_ || { echo "Error: fungsi SG_ tidak terexport"; exit 1; }
+          EXPORTS=$(nm -gU SkyGfxMetal.dylib)
+          for sym in SG_SetEnabled SG_SetPreset SG_SetColorFilter SG_SetFilterIntensity \
+                     SG_SetFXAA SG_SetSharpness SG_SetClarity SG_SetBloom SG_SetBloomThreshold \
+                     SG_SetSaturation SG_SetContrast SG_SetVignette SG_SetTonemap SG_SetSunGlare \
+                     SG_SetCloudHD SG_SetTime SG_SetQuality SG_SetSun SG_SetOverlayRect SG_GetInfo; do
+            if ! echo "$EXPORTS" | grep -q "_$sym\$"; then
+              echo "Error: simbol $sym tidak terexport"
+              exit 1
+            fi
+          done
+          echo "Semua simbol SG_* terexport."
 
       - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v4
