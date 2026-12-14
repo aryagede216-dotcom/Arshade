@@ -1,4 +1,4 @@
-name: Build ARshade Dylib
+name: Build SkyGfxMetal Dylib
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: build-arshade-${{ github.ref }}
+  group: build-skygfx-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -20,12 +20,10 @@ jobs:
 
       - name: Compile Objective-C++ to iOS Dylib
         run: |
-          SRC_FILE=$(grep -rl "SetSSAOEnabled" . --include="*.mm" | head -n 1)
+          # Cari file baru lewat fungsi khasnya (SG_SetEnabled), jadi file ARshade lama tidak ikut terpilih
+          SRC_FILE=$(grep -rl "SG_SetEnabled" . --include="*.mm" | head -n 1)
           if [ -z "$SRC_FILE" ]; then
-            SRC_FILE=$(find . -maxdepth 3 -name "*.mm" ! -name "AMLGraphics.mm" | head -n 1)
-          fi
-          if [ -z "$SRC_FILE" ]; then
-            echo "Error: File .mm shader ARshade tidak ditemukan!"
+            echo "Error: SkyGfxMetal.mm tidak ditemukan! Pastikan file ada di repo."
             exit 1
           fi
           echo "Compiling: $SRC_FILE"
@@ -38,18 +36,24 @@ jobs:
             -arch arm64 \
             -miphoneos-version-min=13.0 \
             -dynamiclib \
-            -install_name @rpath/ARshade.dylib \
+            -install_name @rpath/SkyGfxMetal.dylib \
             -framework Foundation \
             -framework UIKit \
             -framework Metal \
             -framework QuartzCore \
-            -o ARshade.dylib \
+            -o SkyGfxMetal.dylib \
             "$SRC_FILE"
 
-          codesign --force --sign - ARshade.dylib
+          codesign --force --sign - SkyGfxMetal.dylib
+
+      - name: Verifikasi Export
+        run: |
+          lipo -info SkyGfxMetal.dylib
+          nm -gU SkyGfxMetal.dylib | grep SG_ || { echo "Error: fungsi SG_ tidak terexport"; exit 1; }
 
       - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ARshade-iOS-Dylib
-          path: ARshade.dylib
+          name: SkyGfxMetal-iOS-Dylib
+          path: SkyGfxMetal.dylib
+          if-no-files-found: error
