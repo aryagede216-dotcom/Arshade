@@ -26,21 +26,21 @@ jobs:
           find . -type f \( -name "*.mm" -o -name "*.m" \) -not -path "./.git/*" | sort
           echo "-----------------------------------"
 
-          # 1) File yang berisi fungsi khas v3 (SG_SetHaze)
-          SRC_FILE=$(grep -rIl "SG_SetHaze" . --include="*.mm" --include="*.m" 2>/dev/null | head -n 1)
+          # 1) File yang berisi penanda versi 4 (SG_GetVersion)
+          SRC_FILE=$(grep -rIl "SG_GetVersion" . --include="*.mm" --include="*.m" 2>/dev/null | head -n 1)
 
           # 2) Cadangan: cari berdasarkan nama
           if [ -z "$SRC_FILE" ]; then
             SRC_FILE=$(find . -type f -iname "SkyGfxMetal*.mm" -not -path "./.git/*" | head -n 1)
             if [ -n "$SRC_FILE" ]; then
-              echo "Peringatan: $SRC_FILE ditemukan lewat nama, tetapi tidak berisi SG_SetHaze."
-              echo "Ini kemungkinan versi LAMA. Upload SkyGfxMetal.mm v3 lalu commit ulang."
+              echo "Peringatan: $SRC_FILE ditemukan lewat nama, tetapi tidak berisi SG_GetVersion."
+              echo "Ini kemungkinan versi LAMA. Upload SkyGfxMetal.mm v4 lalu commit ulang."
             fi
           fi
 
           if [ -z "$SRC_FILE" ]; then
             echo "Error: tidak ada file sumber SkyGfxMetal di repo ini."
-            echo "Pastikan SkyGfxMetal.mm (v3) sudah di-commit ke branch ${GITHUB_REF_NAME}."
+            echo "Pastikan SkyGfxMetal.mm (v4) sudah di-commit ke branch ${GITHUB_REF_NAME}."
             exit 1
           fi
 
@@ -72,10 +72,8 @@ jobs:
           lipo -info SkyGfxMetal.dylib
           EXPORTS=$(nm -gU SkyGfxMetal.dylib)
           for sym in SG_SetEnabled SG_SetPreset SG_SetColorFilter SG_SetFilterIntensity \
-                     SG_SetFXAA SG_SetSharpness SG_SetClarity SG_SetBloom SG_SetBloomThreshold \
-                     SG_SetSaturation SG_SetContrast SG_SetVignette SG_SetTonemap SG_SetSunGlare \
-                     SG_SetCloudHD SG_SetHaze SG_SetGrain SG_SetAberration \
-                     SG_SetTime SG_SetQuality SG_SetSun SG_SetOverlayRect SG_GetInfo; do
+                     SG_SetFXAA SG_SetSharpness SG_SetCloudHD SG_SetHaze SG_SetGrain \
+                     SG_SetTime SG_SetOverlayRect SG_GetVersion SG_GetInfo; do
             if ! echo "$EXPORTS" | grep -q "_$sym\$"; then
               echo "Error: simbol $sym tidak terexport"
               exit 1
