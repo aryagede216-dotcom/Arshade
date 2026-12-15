@@ -1,22 +1,14 @@
 // ============================================================================
-// SkyGfxMetal.mm v4.0 (ramping)  -  Tweak grafis iOS untuk ReSA Multiplayer
+// SkyGfxMetal.mm v4.1 (Atmospheric Realism) - Tweak grafis iOS untuk ReSA Multiplayer
 //
-// Satu pass post-process Metal tepat sebelum presentDrawable (di atas post-FX bawaan ReSA).
+// Disesuaikan dengan tampilan referensi:
+//   - Tonemap matte-filmic lembut (shadow lifted, highlight roll-off halus)
+//   - Warna siang natural & jernih, pagi/senja keemasan, malam warm amber-bronze
+//   - Kabut atmosferik (haze) bertingkat dari cakrawala ke langit
+//   - Soft light diffusion (pendaran cahaya halus di lampu jalan & celah pohon)
+//   - Proteksi HUD (teks chat, radar, dan bar status tetap tajam)
 //
-// Yang DIPERTAHANKAN (berpengaruh langsung ke tampilan):
-//   - Filter warna: PS2, GTA 6 (ikut jam game), GTA 6 Sunset, GTA 6 Neon
-//   - Haze lembap + gradasi langit (bagian dari gaya GTA 6)
-//   - Awan HD
-//   - Film grain
-//   - FXAA + Sharpen
-//
-// Yang DIHAPUS karena tumpang tindih atau sudah ada di engine ReSA:
-//   - Bloom, sun glare (+ penghitungan posisi matahari), clarity, aberasi lensa
-//   - Slider kontras / tonemap / saturasi / vignette terpisah (sudah menyatu di filter)
-//   - 11 filter yang menduplikasi filter bawaan ReSA (Cinematic, Vivid, Golden Hour, dst.)
-//   - Kualitas bertingkat (efek yang tersisa sudah ringan)
-//
-// Semua export berawalan SG_. JANGAN pasang bersamaan dengan dylib shader lama.
+// Semua export berawalan SG_. Kompatibel penuh dengan SkyGfxMenu.lua.
 // ============================================================================
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -31,13 +23,13 @@
 // Parameter
 // ---------------------------------------------------------------------------
 static bool  g_enabled    = true;
-static float g_filterMode = 2.0f;   // 0 mati, 1 PS2, 2 GTA 6, 3 GTA 6 Sunset, 4 GTA 6 Neon
-static float g_filterInt  = 0.85f;
+static float g_filterMode = 2.0f;   // 0 mati, 1 PS2, 2 GTA 6 (Dinamis), 3 Golden Dawn/Sunset, 4 Warm Night
+static float g_filterInt  = 0.88f;
 static float g_fxaa       = 0.85f;
-static float g_sharpness  = 0.50f;
-static float g_cloudHD    = 0.85f;
-static float g_haze       = 0.45f;
-static float g_grain      = 0.30f;
+static float g_sharpness  = 0.45f;
+static float g_cloudHD    = 0.78f;
+static float g_haze       = 0.68f;
+static float g_grain      = 0.22f;
 static float g_hour       = 12.0f;  // jam game 0..24
 static float g_frameCtr   = 0.0f;
 
@@ -63,7 +55,7 @@ static id<MTLRenderPipelineState> g_pipe    = nil;
 static MTLPixelFormat             g_fmt     = MTLPixelFormatInvalid;
 static id<MTLTexture>             g_copyTex = nil;
 static NSUInteger                 g_texW = 0, g_texH = 0;
-static char                       g_doneKey;   // penanda command buffer sudah diproses
+static char                       g_doneKey;
 
 // ---------------------------------------------------------------------------
 // Preset (urutan sama dengan PRESETS di SkyGfxMenu.lua)
@@ -71,10 +63,10 @@ static char                       g_doneKey;   // penanda command buffer sudah d
 struct SGPreset { float mode, filterInt, fxaa, sharp, cloud, haze, grain; };
 static const SGPreset kPresets[5] = {
     // mode  int    fxaa   sharp  cloud  haze   grain
-    {  2, 0.85f, 0.85f, 0.50f, 0.85f, 0.45f, 0.30f }, // GTA 6
-    {  3, 0.90f, 0.85f, 0.48f, 0.90f, 0.55f, 0.30f }, // GTA 6 Sunset
-    {  4, 0.90f, 0.85f, 0.45f, 0.60f, 0.40f, 0.35f }, // GTA 6 Neon
-    {  1, 0.60f, 0.80f, 0.45f, 0.60f, 0.00f, 0.00f }, // PS2 HD
+    {  2, 0.88f, 0.85f, 0.45f, 0.78f, 0.68f, 0.22f }, // GTA 6 (Dinamis ikut jam - sesuai foto)
+    {  3, 0.92f, 0.85f, 0.42f, 0.82f, 0.78f, 0.22f }, // Golden Dawn / Sunset (Foto 1 & 4)
+    {  4, 0.90f, 0.85f, 0.42f, 0.55f, 0.62f, 0.24f }, // Warm Amber Night (Foto 2)
+    {  1, 0.65f, 0.80f, 0.45f, 0.65f, 0.35f, 0.15f }, // PS2 HD
     {  0, 0.00f, 0.85f, 0.50f, 0.50f, 0.00f, 0.00f }, // HD Saja (tanpa warna)
 };
 
@@ -129,14 +121,14 @@ inline bool inOverlay(float2 uv, constant Uniforms& u) {
     return (uv.x >= u.ovX && uv.x <= u.ovX + u.ovW && uv.y >= u.ovY && uv.y <= u.ovY + u.ovH);
 }
 
-// Goresan tipis (teks/ikon HUD) dilewati agar tidak kabur
+// Goresan tipis (teks chat/uang/ikon HUD) dilewati agar tetap tajam & tidak tertutup kabut
 inline bool isThinHUD(texture2d<half> tex, sampler s, float2 uv, float2 texel, half cL) {
     half nL = getLuma(tex.sample(s, uv + float2(-texel.x, 0.0)).rgb);
     half nR = getLuma(tex.sample(s, uv + float2( texel.x, 0.0)).rgb);
     half nD = getLuma(tex.sample(s, uv + float2(0.0, -texel.y)).rgb);
     half nU = getLuma(tex.sample(s, uv + float2(0.0,  texel.y)).rgb);
-    bool h = (abs(nL - cL) > 0.60h && abs(nR - cL) > 0.60h);
-    bool v = (abs(nD - cL) > 0.60h && abs(nU - cL) > 0.60h);
+    bool h = (abs(nL - cL) > 0.52h && abs(nR - cL) > 0.52h);
+    bool v = (abs(nD - cL) > 0.52h && abs(nU - cL) > 0.52h);
     return (h || v);
 }
 
@@ -169,42 +161,58 @@ inline half3 fxaaLite(texture2d<half> tex, sampler s, float2 uv, float2 texel, h
     return mix(cM, res, strength);
 }
 
-// Grading bergaya GTA 6: matte lift + kurva S, bayangan teal, highlight hangat (jingga saat senja,
-// magenta neon saat malam), vibrance, dan highlight rolloff. `hour` menentukan suasana.
-// Kontras, saturasi, dan rolloff sudah menyatu di sini sehingga tidak perlu slider terpisah.
-inline half3 sgGta6(half3 col, float hour) {
-    float dayF  = smoothstep(5.0, 7.5, hour) * (1.0 - smoothstep(18.0, 20.5, hour));
-    half  gold  = half(saturate(max(bell(hour, 6.4, 1.5), bell(hour, 18.6, 1.6))));
+// Grading Atmospheric Realism (sesuai 4 foto referensi):
+// - Siang (Foto 3): natural earthy, kontras seimbang, langit biru pucat bersih
+// - Pagi/Senja (Foto 1 & 4): warm golden-amber / honey haze & shadow earthy
+// - Malam (Foto 2): warm amber-bronze dengan cahaya lampu jalan oranye hangat
+inline half3 sgAtmosphericGrade(half3 col, float hour) {
+    float dayF  = smoothstep(5.0, 8.0, hour) * (1.0 - smoothstep(17.5, 20.0, hour));
+    half  gold  = half(saturate(max(bell(hour, 6.2, 2.0), bell(hour, 18.2, 2.0))));
     half  night = half(1.0 - dayF);
-    half  l = getLuma(col);
+    half  l     = getLuma(col);
 
-    half3 f = saturate(col * 0.97h + 0.012h);
-    f = mix(f, f * f * (3.0h - 2.0h * f), 0.45h);
+    // 1. Matte filmic curve: angkat shadow sedikit (soft black) + kurva S halus
+    half3 f = saturate(col * 0.94h + 0.020h);
+    f = mix(f, f * f * (3.0h - 2.0h * f), 0.36h);
 
-    half3 shadowTint = mix(half3(0.88h, 1.00h, 1.04h), half3(0.80h, 0.88h, 1.12h), night);
-    half3 highTint   = mix(half3(1.10h, 1.02h, 0.88h), half3(1.20h, 0.92h, 0.72h), gold);
-    highTint = mix(highTint, half3(1.18h, 0.80h, 1.10h), night * 0.8h);
-    half hi = smoothstep(0.18h, 0.78h, l);
+    // 2. Shadow & Highlight tint mengikuti jam
+    // Siang: shadow cool-slate halus, highlight netral jernih
+    half3 dayShadow = half3(0.94h, 0.98h, 1.02h);
+    half3 dayHigh   = half3(1.01h, 1.00h, 0.98h);
+
+    // Malam (Foto 2): shadow warm-bronze gelap, highlight oranye-amber lampu jalan
+    half3 nightShadow = half3(0.96h, 0.87h, 0.78h);
+    half3 nightHigh   = half3(1.24h, 0.92h, 0.66h);
+
+    half3 shadowTint = mix(nightShadow, dayShadow, half(dayF));
+    half3 highTint   = mix(nightHigh,   dayHigh,   half(dayF));
+
+    // Pagi / Senja (Foto 1 & 4): nuansa golden-amber / earthy honey
+    shadowTint = mix(shadowTint, half3(1.02h, 0.96h, 0.86h), gold * 0.85h);
+    highTint   = mix(highTint,   half3(1.18h, 0.98h, 0.76h), gold * 0.90h);
+
+    half hi = smoothstep(0.15h, 0.78h, l);
     f *= mix(shadowTint, highTint, hi);
 
+    // 3. Saturasi natural (tidak berlebihan seperti kartun, menjaga detail aspal & pepohonan)
     half chroma = max(f.r, max(f.g, f.b)) - min(f.r, min(f.g, f.b));
-    half vib = 1.0h + (1.0h - smoothstep(0.10h, 0.65h, chroma)) * 0.35h + gold * 0.10h;
-    f = sgSat(f, vib * 1.16h);
+    half vib = 0.96h + (1.0h - smoothstep(0.12h, 0.60h, chroma)) * 0.14h + gold * 0.06h;
+    f = sgSat(f, vib);
 
-    f = f / (1.0h + max(f - 0.82h, 0.0h) * 0.55h);
+    // 4. Creamy highlight roll-off agar langit & lampu tidak pecah
+    f = f / (1.0h + max(f - 0.74h, 0.0h) * 0.62h);
     return f;
 }
 
-// 1 = PS2, 2..4 = GTA 6 / Sunset / Neon (jam untuk 3 dan 4 sudah dioverride dari luar)
 inline half3 sgFilter(int mode, half3 col, float hour) {
     half lf = getLuma(col);
     half3 f = col;
-    if (mode == 1) {                       // PS2: kontras naik, bayangan kebiruan, highlight hangat
-        f = sgContrast(col, 1.10h);
-        f *= mix(half3(0.93h, 0.99h, 1.08h), half3(1.10h, 1.03h, 0.90h), smoothstep(0.15h, 0.80h, lf));
-        f = sgSat(f, 1.18h);
+    if (mode == 1) {
+        f = sgContrast(col, 1.08h);
+        f *= mix(half3(0.94h, 0.98h, 1.05h), half3(1.08h, 1.01h, 0.90h), smoothstep(0.15h, 0.80h, lf));
+        f = sgSat(f, 1.08h);
     } else if (mode >= 2) {
-        f = sgGta6(col, hour);
+        f = sgAtmosphericGrade(col, hour);
     }
     return f;
 }
@@ -223,11 +231,11 @@ fragment half4 sg_fs(VertexOut in [[stage_in]],
     half baseLuma = getLuma(base.rgb);
     if (isThinHUD(tex, s, uv, texel, baseLuma)) return base;
 
-    // Jam efektif: Sunset = senja tetap, Neon = malam tetap, lainnya = jam game
+    // Jam efektif: mode 3 = Golden Dawn/Sunset (06:15), mode 4 = Warm Night (01:00), mode 2 = jam game
     int   fmode = int(u.filterMode + 0.5);
-    float eh    = (fmode == 3) ? 18.4 : ((fmode == 4) ? 22.0 : u.hour);
-    float dayF  = smoothstep(5.0, 7.5, eh) * (1.0 - smoothstep(18.0, 20.5, eh));
-    float goldF = saturate(max(bell(eh, 6.4, 1.5), bell(eh, 18.6, 1.6)));
+    float eh    = (fmode == 3) ? 6.25 : ((fmode == 4) ? 1.0 : u.hour);
+    float dayF  = smoothstep(5.0, 8.0, eh) * (1.0 - smoothstep(17.5, 20.0, eh));
+    float goldF = saturate(max(bell(eh, 6.2, 2.0), bell(eh, 18.2, 2.0)));
 
     half3 col = base.rgb;
     float noise = ignNoise(in.position.xy);
@@ -235,7 +243,7 @@ fragment half4 sg_fs(VertexOut in [[stage_in]],
     // 1. FXAA
     if (u.fxaa > 0.01) col = fxaaLite(tex, s, uv, texel, half(saturate(u.fxaa)));
 
-    // 2. Adaptive sharpen
+    // 2. Adaptive sharpen (menjaga tekstur jalan, papan nama toko, & karakter tetap tajam)
     if (u.sharpness > 0.01) {
         half3 nL = tex.sample(s, uv + float2(-texel.x, 0.0)).rgb;
         half3 nR = tex.sample(s, uv + float2( texel.x, 0.0)).rgb;
@@ -243,16 +251,36 @@ fragment half4 sg_fs(VertexOut in [[stage_in]],
         half3 nU = tex.sample(s, uv + float2(0.0,  texel.y)).rgb;
         half3 avg = 0.25h * (nL + nR + nD + nU);
         half edge = abs(baseLuma - getLuma(avg));
-        half guard = 1.0h - smoothstep(0.16h, 0.48h, edge);
-        half3 detail = clamp(base.rgb - avg, -0.15h, 0.15h);
-        col += detail * half(u.sharpness * 1.30) * guard;
+        half guard = 1.0h - smoothstep(0.15h, 0.45h, edge);
+        half3 detail = clamp(base.rgb - avg, -0.14h, 0.14h);
+        col += detail * half(u.sharpness * 1.25) * guard;
     }
 
-    // 3. Awan HD: kontras dua skala di area langit, bayangan perut awan, puncak hangat.
-    //    Tanpa depth buffer, area langit diperkirakan dari posisi layar dan kecerahan.
-    if (u.cloudHD > 0.01 && uv.y < 0.74) {
-        half skyFade = half(1.0 - smoothstep(0.48, 0.74, uv.y));
-        half mask = skyFade * smoothstep(0.30h, 0.50h, baseLuma);
+    // 3. Soft Light Diffusion / Bloom-lite (pendaran cahaya lembut pada lampu jalan & celah pohon)
+    if (u.haze > 0.05) {
+        constexpr float2 bd[8] = {
+            float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
+            float2( 0.71, 0.71), float2(-0.71, 0.71), float2(0.71, -0.71), float2(-0.71, -0.71)
+        };
+        half3 glowAcc = half3(0.0h);
+        for (int i = 0; i < 8; i++) {
+            float2 suv = clamp(uv + bd[i] * texel * (14.0 * scale), float2(0.002), float2(0.998));
+            half3 sc = tex.sample(s, suv).rgb;
+            half sl = getLuma(sc);
+            half w = smoothstep(0.58h, 0.95h, sl);
+            glowAcc += sc * w;
+        }
+        glowAcc *= 0.125h;
+        half3 glowTint = mix(half3(1.15h, 0.85h, 0.58h), half3(0.98h, 1.00h, 1.02h), half(dayF));
+        glowTint = mix(glowTint, half3(1.16h, 0.94h, 0.70h), half(goldF));
+        half glowAmt = half(saturate(u.haze)) * (0.14h + half(goldF) * 0.08h + half(1.0 - dayF) * 0.06h);
+        col += glowAcc * glowTint * glowAmt;
+    }
+
+    // 4. Awan HD: mempertegas volume awan secara lembut tanpa membuat tepi kasar (sesuai Foto 3)
+    if (u.cloudHD > 0.01 && uv.y < 0.72) {
+        half skyFade = half(1.0 - smoothstep(0.45, 0.72, uv.y));
+        half mask = skyFade * smoothstep(0.32h, 0.52h, baseLuma);
         if (mask > 0.02h) {
             constexpr float2 cd[8] = {
                 float2( 1.0,  0.0), float2(-1.0,  0.0), float2(0.0,  1.0), float2(0.0, -1.0),
@@ -261,60 +289,69 @@ fragment half4 sg_fs(VertexOut in [[stage_in]],
             half b1 = 0.0h;
             half b2 = 0.0h;
             for (int i = 0; i < 8; i++) {
-                float2 c1 = clamp(uv + cd[i] * texel * (9.0 * scale),  float2(0.002), float2(0.998));
-                float2 c2 = clamp(uv + cd[i] * texel * (30.0 * scale), float2(0.002), float2(0.998));
+                float2 c1 = clamp(uv + cd[i] * texel * (10.0 * scale), float2(0.002), float2(0.998));
+                float2 c2 = clamp(uv + cd[i] * texel * (32.0 * scale), float2(0.002), float2(0.998));
                 b1 += getLuma(tex.sample(s, c1).rgb);
                 b2 += getLuma(tex.sample(s, c2).rgb);
             }
-            half fine   = clamp(baseLuma - b1 * 0.125h, -0.12h, 0.12h);
-            half coarse = clamp(baseLuma - b2 * 0.125h, -0.18h, 0.18h);
+            half fine   = clamp(baseLuma - b1 * 0.125h, -0.10h, 0.10h);
+            half coarse = clamp(baseLuma - b2 * 0.125h, -0.16h, 0.16h);
             half k = half(saturate(u.cloudHD)) * mask;
 
-            col *= max(1.0h + (fine * 2.2h + coarse * 1.6h) * k, 0.5h);
+            col *= max(1.0h + (fine * 1.6h + coarse * 1.4h) * k, 0.55h);
 
-            half shade = saturate(-coarse * 4.0h);
-            half lit   = saturate(coarse * 4.0h);
-            col = mix(col, col * half3(0.92h, 0.96h, 1.04h), shade * k);
+            half shade = saturate(-coarse * 3.5h);
+            half lit   = saturate(coarse * 3.5h);
+            col = mix(col, col * half3(0.93h, 0.96h, 1.02h), shade * k);
 
-            half3 warmC = mix(half3(1.00h, 0.95h, 0.85h), half3(1.00h, 0.70h, 0.45h), half(goldF));
-            col += warmC * lit * k * 0.08h;
+            half3 warmC = mix(half3(1.00h, 0.98h, 0.94h), half3(1.05h, 0.82h, 0.58h), half(goldF));
+            col += warmC * lit * k * 0.06h;
         }
     }
 
-    // 4. Haze lembap: kabut berwarna (biru-abu siang, jingga senja, ungu malam), terkuat di sekitar cakrawala.
-    //    Tanpa depth buffer, kekuatannya mengikuti posisi vertikal di layar.
+    // 5. Kabut Atmosferik (Volumetric-style Haze):
+    //    Menyelimuti cakrawala, bukit, dan pohon jauh (sangat terasa di Foto 1, 2, & 4)
     if (u.haze > 0.01) {
-        float band = bell(uv.y, 0.52, 0.24);
-        half3 hazeDay = mix(half3(0.70h, 0.80h, 0.92h), half3(1.00h, 0.74h, 0.52h), half(goldF));
-        half3 hazeCol = mix(half3(0.22h, 0.20h, 0.40h), hazeDay, half(dayF));
+        float horizonBand = bell(uv.y, 0.44, 0.28);
+        float upperLift   = (1.0 - smoothstep(0.10, 0.68, uv.y)) * 0.55;
+        float depthMask   = saturate(horizonBand + upperLift);
+
+        // Warna kabut: siang (abu-biru lembut), pagi/senja (keemasan/honey), malam (cokelat-amber hangat)
+        half3 hazeDay   = half3(0.76h, 0.81h, 0.86h);
+        half3 hazeGold  = half3(0.94h, 0.73h, 0.50h);
+        half3 hazeNight = half3(0.34h, 0.22h, 0.13h);
+
+        half3 hazeCol = mix(hazeNight, hazeDay, half(dayF));
+        hazeCol = mix(hazeCol, hazeGold, half(goldF));
+
         half lumaNow = getLuma(col);
-        half amt = half(band * saturate(u.haze)) * 0.40h * (1.0h - smoothstep(0.80h, 1.0h, lumaNow));
-        col = mix(col, hazeCol * (0.55h + lumaNow * 0.55h), amt);
+        half hazeStrength = half(depthMask * saturate(u.haze)) * (0.42h + half(goldF) * 0.14h);
+        col = mix(col, hazeCol * (0.52h + lumaNow * 0.58h), hazeStrength);
     }
 
-    // 5. Gradasi langit (hanya gaya GTA 6): biru dalam di atas, jingga/pink dekat cakrawala saat senja
-    if (fmode >= 2 && uv.y < 0.56) {
-        half skyM = half(1.0 - smoothstep(0.30, 0.56, uv.y)) * smoothstep(0.28h, 0.50h, baseLuma);
+    // 6. Gradasi langit natural (biru pucat lembut saat siang seperti Foto 3, hangat saat pagi/senja)
+    if (fmode >= 2 && uv.y < 0.58) {
+        half skyM = half(1.0 - smoothstep(0.28, 0.58, uv.y)) * smoothstep(0.28h, 0.50h, baseLuma);
         if (skyM > 0.02h) {
-            half vh = half(smoothstep(0.0, 0.5, uv.y));
-            half3 topT = mix(half3(0.80h, 0.86h, 1.10h), half3(0.90h, 0.97h, 1.08h), half(dayF));
-            half3 horT = mix(half3(1.04h, 1.00h, 0.94h), half3(1.20h, 0.86h, 0.76h), half(goldF));
+            half vh = half(smoothstep(0.0, 0.55, uv.y));
+            half3 topT = mix(half3(0.86h, 0.84h, 0.82h), half3(0.92h, 0.96h, 1.03h), half(dayF));
+            half3 horT = mix(half3(1.02h, 0.99h, 0.95h), half3(1.14h, 0.92h, 0.74h), half(goldF));
             half3 skyT = mix(topT, horT, vh);
-            col = mix(col, col * skyT, skyM * 0.85h);
+            col = mix(col, col * skyT, skyM * 0.78h);
         }
     }
 
-    // 6. Filter warna (satu-satunya grading; kontras/saturasi/rolloff sudah ada di dalamnya)
+    // 7. Filter warna utama
     if (fmode > 0 && u.filterInt > 0.01) {
         half fi = half(saturate(u.filterInt));
         half3 f = sgFilter(fmode, col, eh);
         col = mix(col, saturate(f), fi);
     }
 
-    // 7. Film grain (bergerak tiap frame, lebih terlihat di area gelap) + dither
+    // 8. Film grain halus + dither anti-banding
     if (u.grain > 0.01) {
         float gn = ignNoise(in.position.xy + float2(u.frame * 5.588238, u.frame * 3.141593));
-        col += half(gn - 0.5) * half(u.grain * 0.07) * (1.15h - getLuma(col));
+        col += half(gn - 0.5) * half(u.grain * 0.055) * (1.12h - getLuma(col));
     }
     col += half((noise - 0.5) / 255.0);
 
@@ -383,12 +420,11 @@ static bool SetupResources(id<MTLDevice> device, MTLPixelFormat fmt, NSUInteger 
 static void ProcessDrawable(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
     bool  ovAct = g_ovActive;
     float ovX = g_ovX, ovY = g_ovY, ovW = g_ovW, ovH = g_ovH;
-    g_ovActive = false;   // Lua mengirim ulang tiap frame
+    g_ovActive = false;
 
     if (!g_enabled || !cmdBuf || !drawable) return;
     if (![(id)drawable respondsToSelector:@selector(texture)]) return;
 
-    // Anti-dobel: bila varian presentDrawable saling memanggil, command buffer yang sama hanya diproses sekali.
     if (objc_getAssociatedObject(cmdBuf, &g_doneKey)) return;
     objc_setAssociatedObject(cmdBuf, &g_doneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -452,19 +488,19 @@ extern "C" {
     #define SG_EXPORT __attribute__((visibility("default")))
 
     SG_EXPORT void SG_SetEnabled(bool on)          { g_enabled = on; }
-    SG_EXPORT void SG_SetPreset(int p)             { ApplyPreset(p); }   // 0 GTA 6, 1 Sunset, 2 Neon, 3 PS2 HD, 4 HD Saja
-    SG_EXPORT void SG_SetColorFilter(int mode)     { g_filterMode = (float)mode; }   // 0 mati, 1 PS2, 2 GTA 6, 3 Sunset, 4 Neon
+    SG_EXPORT void SG_SetPreset(int p)             { ApplyPreset(p); }
+    SG_EXPORT void SG_SetColorFilter(int mode)     { g_filterMode = (float)mode; }
     SG_EXPORT void SG_SetFilterIntensity(float v)  { g_filterInt = v; }
     SG_EXPORT void SG_SetFXAA(float v)             { g_fxaa = v; }
     SG_EXPORT void SG_SetSharpness(float v)        { g_sharpness = v; }
     SG_EXPORT void SG_SetCloudHD(float v)          { g_cloudHD = v; }
     SG_EXPORT void SG_SetHaze(float v)             { g_haze = v; }
     SG_EXPORT void SG_SetGrain(float v)            { g_grain = v; }
-    SG_EXPORT void SG_SetTime(float hour)          { g_hour = hour; }   // jam game 0..24
+    SG_EXPORT void SG_SetTime(float hour)          { g_hour = hour; }
     SG_EXPORT void SG_SetOverlayRect(bool active, float x, float y, float w, float h) {
         g_ovActive = active; g_ovX = x; g_ovY = y; g_ovW = w; g_ovH = h;
     }
-    SG_EXPORT const char* SG_GetVersion() { return "4.0"; }
+    SG_EXPORT const char* SG_GetVersion() { return "4.1"; }
     SG_EXPORT const char* SG_GetInfo() {
         snprintf(g_info, sizeof(g_info), "Frames:%d | %dx%d | %s%s%s",
                  g_frames, g_lastW, g_lastH, g_status, g_errStr[0] ? " | " : "", g_errStr);
